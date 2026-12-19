@@ -1,6 +1,6 @@
 {
   "name": "lanvault",
-  "version": "0.2.5",
+  "version": "0.2.6",
   "private": true,
   "description": "Zero-cloud, LAN-only file sharing and continuity between a Windows PC and any smartphone browser.",
   "author": "LanVault",

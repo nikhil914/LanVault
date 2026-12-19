@@ -15,12 +15,15 @@ export async function uploadFile(options: {
   file: File;
   conflictMode: 'keep-both' | 'overwrite' | 'skip';
   onProgress?: (sent: number, total: number) => void;
-}): Promise<void> {
+  signal?: AbortSignal;
+}): Promise<'done' | 'skipped'> {
+  const signal = options.signal;
   const key = resumeKey(options.shareId, options.relativeDir, options.file);
   const resumeUploadId = localStorage.getItem(key) ?? undefined;
   const initRes = await fetch('/api/uploads/init', {
     method: 'POST',
     credentials: 'include',
+    signal,
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({
       shareId: options.shareId,
@@ -42,7 +45,7 @@ export async function uploadFile(options: {
   if (!initRes.ok) throw new Error(init.error?.message ?? 'Upload init failed');
   if (init.status === 'skipped') {
     localStorage.removeItem(key);
-    return;
+    return 'skipped';
   }
   localStorage.setItem(key, init.uploadId);
 
@@ -67,6 +70,7 @@ export async function uploadFile(options: {
         const put = await fetch(`/api/uploads/${init.uploadId}/chunks/${index}`, {
           method: 'PUT',
           credentials: 'include',
+          signal,
           headers: {
             'content-type': 'application/octet-stream',
             'x-chunk-sha256': checksum
@@ -79,6 +83,7 @@ export async function uploadFile(options: {
         }
         break;
       } catch (error) {
+        if (signal?.aborted) throw error;
         attempt += 1;
         if (attempt >= 5) throw error;
         await new Promise((resolve) => setTimeout(resolve, 250 * attempt));
@@ -90,20 +95,33 @@ export async function uploadFile(options: {
 
   const workers = Array.from({ length: Math.min(UPLOAD_CONCURRENCY, Math.max(pending.length, 1)) }, async () => {
     while (pending.length > 0) {
+      if (signal?.aborted) return;
       const index = pending.shift();
       if (index === undefined) return;
       await sendChunk(index);
     }
   });
-  await Promise.all(workers);
+  const cancel = () => {
+    localStorage.removeItem(key);
+    void fetch(`/api/uploads/${init.uploadId}`, { method: 'DELETE', credentials: 'include' }).catch(() => undefined);
+    return new DOMException('Upload cancelled', 'AbortError');
+  };
+  try {
+    await Promise.all(workers);
+  } catch (error) {
+    throw signal?.aborted ? cancel() : error;
+  }
+  if (signal?.aborted) throw cancel();
 
   const complete = await fetch(`/api/uploads/${init.uploadId}/complete`, {
     method: 'POST',
-    credentials: 'include'
+    credentials: 'include',
+    signal
   });
   if (!complete.ok) {
     const body = await complete.json() as { error?: { message: string } };
     throw new Error(body.error?.message ?? 'Upload complete failed');
   }
   localStorage.removeItem(key);
+  return 'done';
 }
