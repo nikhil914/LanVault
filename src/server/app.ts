@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import http from 'node:http';
@@ -62,6 +63,8 @@ export interface LanVaultRuntime {
   uploads: ChunkedUploadManager;
   clipboard: ClipboardStore;
   hub: WebSocketHub;
+  /** Emits 'settings' with the new values when the console changes them. */
+  events: EventEmitter;
   tls: TlsMaterial | null;
   dataDir: string;
   pairingUrl: () => string;
@@ -102,7 +105,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
 
   const settings = defaultSettings(resolved);
   const desktopToken = resolved.desktopToken ?? generateDesktopToken();
-  const sessions = new SessionManager(settings.idleTimeoutMs);
+  const sessions = new SessionManager(settings.idleTimeoutMs, path.join(resolved.dataDir, 'sessions.json'));
   const shares = new ShareRegistry(resolved.dataDir);
   const audit = new AuditLog(resolved.dataDir);
   const uploads = new ChunkedUploadManager(resolved.dataDir);
@@ -123,6 +126,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     isAllowedOrigin: (origin) => networkPolicy.isAllowedOrigin(origin)
   });
   hub.setCastEnabled(settings.windowCastEnabled);
+  const events = new EventEmitter();
 
   let tls: TlsMaterial | null = null;
   if (settings.tlsEnabled) {
@@ -343,8 +347,8 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
       pending = await sessions.waitForResolution(requestId, PAIRING_LONG_POLL_MS);
     }
     if (pending.status === 'approved') {
-      const session = sessions.consumeApprovedSession(requestId, request.lanRemoteIp);
-      reply.setCookie(SESSION_COOKIE_NAME, session.sessionId, sessionCookieOptions(settings.tlsEnabled));
+      const { token } = sessions.consumeApprovedSession(requestId, request.lanRemoteIp);
+      reply.setCookie(SESSION_COOKIE_NAME, token, sessionCookieOptions(settings.tlsEnabled));
     }
     return {
       requestId: pending.requestId,
@@ -369,7 +373,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     return { ok: true };
   });
 
-  app.get('/api/shares', { preHandler: mobileAuth }, async () => shares.list().map(toPublicShare));
+  app.get('/api/shares', { preHandler: mobileAuth }, async () => shares.list().filter((share) => share.available).map(toPublicShare));
 
   app.get('/api/shares/:shareId/list', { preHandler: mobileAuth }, async (request) => {
     const session = requireSession(request);
@@ -682,6 +686,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
         allowDeleteRename: share.allowDeleteRename,
         expiresAt: share.expiresAt,
         temporary: share.temporary,
+        available: share.available,
         canonicalRoot: share.canonicalRoot
       })),
       devices: sessions.listDevices(),
@@ -845,14 +850,19 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
       idleTimeoutMs?: number;
       windowCastEnabled?: boolean;
     };
-    if (typeof body.idleTimeoutMs === 'number') {
-      settings.idleTimeoutMs = body.idleTimeoutMs;
-      sessions.setIdleTimeoutMs(body.idleTimeoutMs);
+    if (body.idleTimeoutMs !== undefined) {
+      const ms = body.idleTimeoutMs;
+      if (typeof ms !== 'number' || !Number.isInteger(ms) || ms < 60_000 || ms > 7 * 24 * 60 * 60_000) {
+        throw new LanVaultError('Idle timeout must be between 1 minute and 7 days.', 400, 'BAD_SETTING');
+      }
+      settings.idleTimeoutMs = ms;
+      sessions.setIdleTimeoutMs(ms);
     }
     if (typeof body.windowCastEnabled === 'boolean') {
       settings.windowCastEnabled = body.windowCastEnabled;
       hub.setCastEnabled(body.windowCastEnabled);
     }
+    events.emit('settings', { ...settings });
     return settings;
   });
 
@@ -890,7 +900,8 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
       return;
     }
     if (meta.sessionId) {
-      const session = sessions.getSession(meta.sessionId);
+      const session = sessions.findById(meta.sessionId);
+      if (!session) return;
       const state = clipboard.setClipboard({
         text,
         source: 'mobile',
@@ -1025,7 +1036,6 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     sessions.stopSweeper();
     shares.stopSweeper();
     uploads.stopSweeper();
-    shares.revokeTemporaryOnShutdown();
     audit.flush();
     if (started) {
       const closing = [closeServer(lanServer)];
@@ -1064,6 +1074,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     uploads,
     clipboard,
     hub,
+    events,
     tls,
     dataDir: resolved.dataDir,
     pairingUrl,

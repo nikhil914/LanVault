@@ -15,7 +15,7 @@ export interface NetworkAdapterInfo {
   mac: string;
   cidr: string | null;
   internal: boolean;
-  kind: 'wifi' | 'ethernet' | 'hotspot' | 'loopback' | 'other';
+  kind: 'wifi' | 'ethernet' | 'hotspot' | 'loopback' | 'virtual' | 'other';
 }
 
 export interface ShareRecord {
@@ -27,6 +27,8 @@ export interface ShareRecord {
   createdAt: number;
   expiresAt: number | null;
   temporary: boolean;
+  /** False while the folder is missing, for example on an unplugged drive. */
+  available: boolean;
 }
 
 export interface PublicShare {

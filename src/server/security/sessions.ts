@@ -12,7 +12,8 @@ import {
 } from '../../shared/constants.js';
 import { AuthError, LanVaultError, NotFoundError } from '../../shared/errors.js';
 import type { DeviceStatus, PairingRequest, PublicDevice, SessionRecord } from '../../shared/types.js';
-import { generatePairingToken, generatePin, randomUuid, safeEqual } from './tokens.js';
+import { readJsonFile, writeJsonAtomic } from '../store/persist.js';
+import { generatePairingToken, generatePin, hashSessionId, randomUuid, safeEqual } from './tokens.js';
 
 export interface PairingSecrets {
   token: string;
@@ -33,11 +34,22 @@ export class SessionManager extends EventEmitter {
   private idleTimeoutMs: number;
   private sweeper: NodeJS.Timeout | null = null;
   private pairingOpen = true;
+  /** One-time cookie values for approved requests, handed out once. */
+  private readonly approvedTokens = new Map<string, string>();
+  private readonly storePath: string | null;
+  private lastSavedAt = 0;
 
-  constructor(idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS) {
+  /**
+   * Sessions are keyed by the SHA-256 of the cookie value. Only that hash is
+   * written to disk, so approved phones survive a restart without the store
+   * holding anything that works as a cookie.
+   */
+  constructor(idleTimeoutMs = DEFAULT_IDLE_TIMEOUT_MS, storePath: string | null = null) {
     super();
     this.idleTimeoutMs = idleTimeoutMs;
     this.pairing = this.freshPairing();
+    this.storePath = storePath;
+    this.restore();
   }
 
   startSweeper(): void {
@@ -55,6 +67,10 @@ export class SessionManager extends EventEmitter {
 
   setIdleTimeoutMs(ms: number): void {
     this.idleTimeoutMs = Math.max(30_000, ms);
+  }
+
+  findById(sessionId: string): SessionRecord | null {
+    return this.sessions.get(sessionId) ?? null;
   }
 
   getIdleTimeoutMs(): number {
@@ -160,8 +176,9 @@ export class SessionManager extends EventEmitter {
       throw new LanVaultError('Pairing request is no longer pending.', 409, 'PAIRING_STATE');
     }
     const now = Date.now();
+    const token = randomUuid() + randomUuid();
     const session: SessionRecord = {
-      sessionId: randomUuid() + randomUuid(),
+      sessionId: hashSessionId(token),
       deviceId: randomUuid(),
       deviceName: request.deviceName,
       userAgent: request.userAgent,
@@ -173,6 +190,8 @@ export class SessionManager extends EventEmitter {
     this.sessions.set(session.sessionId, session);
     request.status = 'approved';
     request.sessionId = session.sessionId;
+    this.approvedTokens.set(request.requestId, token);
+    this.save(true);
     this.emit('approved', session, request);
     this.emit('devices-updated');
     return session;
@@ -212,9 +231,10 @@ export class SessionManager extends EventEmitter {
     });
   }
 
-  consumeApprovedSession(requestId: string, remoteIp: string): SessionRecord {
+  consumeApprovedSession(requestId: string, remoteIp: string): { session: SessionRecord; token: string } {
     const request = this.getRequest(requestId);
-    if (request.status !== 'approved' || !request.sessionId) {
+    const token = this.approvedTokens.get(requestId);
+    if (request.status !== 'approved' || !request.sessionId || !token) {
       throw new AuthError('Pairing request is not approved.', 403);
     }
     if (request.remoteIp !== remoteIp) {
@@ -224,16 +244,18 @@ export class SessionManager extends EventEmitter {
     if (!session) {
       throw new AuthError('Session is no longer valid.', 401);
     }
+    this.approvedTokens.delete(requestId);
     request.sessionId = undefined;
-    return session;
+    return { session, token };
   }
 
-  getSession(sessionId: string | undefined): SessionRecord {
-    if (!sessionId) {
+  /** Looks a session up by its cookie value. */
+  getSession(token: string | undefined): SessionRecord {
+    if (!token) {
       throw new AuthError('Authentication required.');
     }
     this.sweep();
-    const session = this.sessions.get(sessionId);
+    const session = this.sessions.get(hashSessionId(token));
     if (!session) {
       throw new AuthError('Authentication required.');
     }
@@ -250,6 +272,7 @@ export class SessionManager extends EventEmitter {
     const now = Date.now();
     session.lastSeenAt = now;
     session.expiresAt = this.idleTimeoutMs > 0 ? now + this.idleTimeoutMs : null;
+    this.save(false);
     return session;
   }
 
@@ -270,6 +293,7 @@ export class SessionManager extends EventEmitter {
     for (const [sessionId, session] of this.sessions) {
       if (session.deviceId === deviceId) {
         this.sessions.delete(sessionId);
+        this.save(true);
         this.emit('revoked', session, 'disconnected');
         this.emit('devices-updated');
         return session;
@@ -282,6 +306,7 @@ export class SessionManager extends EventEmitter {
     const session = this.sessions.get(sessionId);
     if (session) {
       this.sessions.delete(sessionId);
+      this.save(true);
       this.emit('revoked', session, 'logout');
       this.emit('devices-updated');
     }
@@ -290,6 +315,8 @@ export class SessionManager extends EventEmitter {
   panic(): void {
     const existing = [...this.sessions.values()];
     this.sessions.clear();
+    this.approvedTokens.clear();
+    this.save(true);
     for (const request of this.requests.values()) {
       if (request.status === 'pending') {
         request.status = 'denied';
@@ -349,6 +376,29 @@ export class SessionManager extends EventEmitter {
     }
   }
 
+  private save(force: boolean): void {
+    if (!this.storePath) return;
+    const now = Date.now();
+    if (!force && now - this.lastSavedAt < 60_000) return;
+    this.lastSavedAt = now;
+    try {
+      writeJsonAtomic(this.storePath, [...this.sessions.values()]);
+    } catch {
+      // Losing the store only means phones pair again after a restart.
+    }
+  }
+
+  private restore(): void {
+    if (!this.storePath) return;
+    const rows = readJsonFile<SessionRecord[]>(this.storePath, []);
+    const now = Date.now();
+    for (const row of Array.isArray(rows) ? rows : []) {
+      if (!row || typeof row.sessionId !== 'string' || !/^[a-f0-9]{64}$/.test(row.sessionId)) continue;
+      if (this.idleTimeoutMs > 0 && row.lastSeenAt + this.idleTimeoutMs <= now) continue;
+      this.sessions.set(row.sessionId, row);
+    }
+  }
+
   private sweep(): void {
     const now = Date.now();
     for (const [id, request] of this.requests) {
@@ -358,12 +408,14 @@ export class SessionManager extends EventEmitter {
       }
       if (request.expiresAt + 10 * 60_000 < now) {
         this.requests.delete(id);
+        this.approvedTokens.delete(id);
       }
     }
     if (this.idleTimeoutMs > 0) {
       for (const [sessionId, session] of this.sessions) {
         if (session.lastSeenAt + this.idleTimeoutMs <= now) {
           this.sessions.delete(sessionId);
+          this.save(true);
           this.emit('revoked', session, 'idle-timeout');
           this.emit('devices-updated');
         }

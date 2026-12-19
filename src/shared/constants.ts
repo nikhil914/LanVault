@@ -1,5 +1,5 @@
 export const APP_NAME = 'LanVault';
-export const APP_VERSION = '0.2.3';
+export const APP_VERSION = '0.2.4';
 
 export const DEFAULT_PORT = 47821;
 export const DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024;

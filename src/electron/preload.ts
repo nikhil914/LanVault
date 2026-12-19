@@ -18,7 +18,9 @@ const api = {
   listWindows: () => ipcRenderer.invoke('lanvault:list-windows') as Promise<WindowSourceInfo[]>,
   applyFirewall: (action: 'create' | 'remove') => ipcRenderer.invoke('lanvault:firewall', action) as Promise<{ ok: boolean; message: string }>,
   restartServer: (patch: { bindAddress?: string; port?: number; tlsEnabled?: boolean }) =>
-    ipcRenderer.invoke('lanvault:restart-server', patch) as Promise<{ ok: boolean; apiBase: string }>,
+    ipcRenderer.invoke('lanvault:restart-server', patch) as Promise<{ ok: boolean; apiBase: string; message?: string }>,
+  getNetworkProfile: () =>
+    ipcRenderer.invoke('lanvault:network-profile') as Promise<{ name: string | null; category: string | null } | null>,
   showWindow: () => ipcRenderer.invoke('lanvault:show-window'),
   setCastingTray: (active: boolean, label?: string) => ipcRenderer.invoke('lanvault:casting-tray', { active, label }),
   onHostEvent: (handler: (event: { type: string; payload?: unknown }) => void) => {

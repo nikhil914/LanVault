@@ -28,7 +28,11 @@ This writes two Windows EXEs:
 
 ## Firewall
 
-Use the Settings screen, or run the Private-profile command shown there from an elevated PowerShell prompt.
+Use the Settings screen, or run the Private-profile command shown there from an elevated PowerShell prompt. If Windows marks your Wi-Fi as a Public network, phones cannot connect; Settings shows a warning when that happens.
+
+## Icon
+
+`assets/icon.png` is drawn by `node scripts/make-icon.mjs`.
 
 ## Security
 
