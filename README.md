@@ -23,8 +23,8 @@ npm run pack:win
 
 This writes two Windows EXEs:
 
-- `release/LanVault-0.2.0-setup.exe` — installer
-- `release/LanVault-0.2.0-portable.exe` — portable app
+- `release/LanVault-<version>-setup.exe` — installer
+- `release/LanVault-<version>-portable.exe` — portable app
 
 ## Firewall
 
@@ -33,3 +33,7 @@ Use the Settings screen, or run the Private-profile command shown there from an 
 ## Security
 
 See `docs/ARCHITECTURE.md` and `docs/SECURITY-CHECKLIST.md`.
+
+## Version
+
+Bump `version` in `package.json` and `APP_VERSION` in `src/shared/constants.ts` together. A test fails if they differ.
