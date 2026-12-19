@@ -3,6 +3,7 @@ import fsp from 'node:fs/promises';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
+import type { Duplex } from 'node:stream';
 import cookie from '@fastify/cookie';
 import fastifyStatic from '@fastify/static';
 import Fastify, { type FastifyInstance, type FastifyReply, type FastifyRequest } from 'fastify';
@@ -30,7 +31,7 @@ import { renderPairPage } from './pair-page.js';
 import { safeResolvePath, sanitizeFileName, toPosixRelative } from './security/safe-resolve-path.js';
 import { SessionManager } from './security/sessions.js';
 import { loadOrCreateTlsMaterial, type TlsMaterial } from './security/tls.js';
-import { generateDesktopToken } from './security/tokens.js';
+import { generateDesktopToken, randomId } from './security/tokens.js';
 import { listShareDirectory } from './shares/listing.js';
 import {
   assertDeleteRename,
@@ -38,6 +39,7 @@ import {
   assertList,
   assertMkdir,
   assertUpload,
+  canList,
   toPublicShare
 } from './shares/permissions.js';
 import { ShareRegistry } from './shares/share-registry.js';
@@ -66,6 +68,11 @@ export interface LanVaultRuntime {
   panic: () => Promise<void>;
 }
 
+function appCsp(scriptNonce?: string): string {
+  const scriptSrc = scriptNonce ? `'self' 'nonce-${scriptNonce}'` : "'self'";
+  return `default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src ${scriptSrc}; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
+}
+
 function applySecurityHeaders(reply: FastifyReply, tlsEnabled: boolean): void {
   reply.header('X-Content-Type-Options', 'nosniff');
   reply.header('X-Frame-Options', 'DENY');
@@ -73,10 +80,7 @@ function applySecurityHeaders(reply: FastifyReply, tlsEnabled: boolean): void {
   reply.header('X-DNS-Prefetch-Control', 'off');
   reply.header('Cross-Origin-Opener-Policy', 'same-origin');
   reply.header('Cross-Origin-Resource-Policy', 'same-origin');
-  reply.header(
-    'Content-Security-Policy',
-    "default-src 'self'; img-src 'self' data: blob:; media-src 'self' blob:; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; connect-src 'self' ws: wss:; frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
-  );
+  reply.header('Content-Security-Policy', appCsp());
   reply.header('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), screen-wake-lock=(self)');
   if (tlsEnabled) {
     reply.header('Strict-Transport-Security', 'max-age=15552000');
@@ -180,7 +184,32 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     void reply.code(status).send({ error: { code: 'REQUEST_FAILED', message } });
   });
 
-  const mobileAuth = createMobileAuth(sessions);
+  const allSockets = new Set<Duplex>();
+  const sessionSockets = new Map<string, Set<Duplex>>();
+  const baseMobileAuth = createMobileAuth(sessions);
+  const mobileAuth = async (request: FastifyRequest, reply: FastifyReply): Promise<void> => {
+    await baseMobileAuth(request, reply);
+    const sessionId = request.lanSession?.sessionId;
+    const socket = request.raw.socket;
+    if (!sessionId || !socket) return;
+    let set = sessionSockets.get(sessionId);
+    if (!set) {
+      set = new Set();
+      sessionSockets.set(sessionId, set);
+    }
+    if (!set.has(socket)) {
+      set.add(socket);
+      socket.once('close', () => set?.delete(socket));
+    }
+  };
+  sessions.on('revoked', (session: { sessionId: string }, reason: string) => {
+    const set = sessionSockets.get(session.sessionId);
+    sessionSockets.delete(session.sessionId);
+    if (!set || reason === 'logout') return;
+    // Cut transfers that are still streaming for a revoked device.
+    for (const socket of set) socket.destroy();
+  });
+
   const desktopAuth = createDesktopAuth(() => desktopToken);
 
   const pairingUrl = (): string => {
@@ -203,8 +232,10 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     if (mobileRoot && fs.existsSync(path.join(mobileRoot, 'index.html'))) {
       return reply.sendFile('index.html', mobileRoot);
     }
+    const nonce = randomId(16);
+    reply.header('Content-Security-Policy', appCsp(nonce));
     reply.type('text/html; charset=utf-8');
-    return renderPairPage();
+    return renderPairPage(nonce);
   };
 
   app.get('/pair', async (_request, reply) => sendMobileApp(reply));
@@ -420,7 +451,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     const body = (request.body ?? {}) as { path?: string; newName?: string };
     const share = shares.get(shareId);
     assertDeleteRename(share);
-    const currentAbs = safeResolvePath(share, body.path ?? '', { mustExist: true });
+    const currentAbs = safeResolvePath(share, body.path ?? '', { mustExist: true, disallowRoot: true });
     const newName = sanitizeFileName(body.newName ?? '');
     const parentRel = toPosixRelative(share.canonicalRoot, path.dirname(currentAbs));
     const nextRel = parentRel ? `${parentRel}/${newName}` : newName;
@@ -448,10 +479,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     const share = shares.get(shareId);
     assertDeleteRename(share);
     const relativePath = query.path ?? '';
-    if (!relativePath) {
-      throw new LanVaultError('Refusing to delete the share root.', 400, 'ROOT_DELETE');
-    }
-    const absolute = safeResolvePath(share, relativePath, { mustExist: true });
+    const absolute = safeResolvePath(share, relativePath, { mustExist: true, disallowRoot: true });
     await fsp.rm(absolute, { recursive: true, force: false });
     audit.record({
       action: 'DELETE',
@@ -493,7 +521,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
       chunkSize: upload.chunkSize || DEFAULT_CHUNK_SIZE_BYTES,
       totalChunks: upload.totalChunks,
       receivedChunks: upload.receivedChunks,
-      storedName: upload.storedName,
+      storedName: canList(share) ? upload.storedName : upload.originalName,
       status: upload.status === 'skipped' ? 'skipped' : 'active'
     };
   });
@@ -507,7 +535,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
       chunkSize: upload.chunkSize,
       totalChunks: upload.totalChunks,
       receivedChunks: upload.receivedChunks,
-      storedName: upload.storedName,
+      storedName: upload.originalName,
       status: upload.status
     };
   });
@@ -551,7 +579,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
       target: upload.relativeDir ? `${upload.relativeDir}/${result.storedName}` : result.storedName,
       detail: upload.status
     });
-    return { ok: true, storedName: result.storedName, status: upload.status };
+    return { ok: true, storedName: canList(share) ? result.storedName : upload.originalName, status: upload.status };
   });
 
   app.delete('/api/uploads/:uploadId', { preHandler: mobileAuth }, async (request) => {
@@ -801,7 +829,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     return settings;
   });
 
-  app.post('/api/desktop/panic', { preHandler: desktopAuth }, async () => {
+  app.post('/api/desktop/panic', { preHandler: desktopAuth }, async (_request, reply) => {
     sessions.panic();
     hub.stopCast();
     audit.record({
@@ -813,9 +841,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
       target: null,
       detail: 'kill-switch'
     });
-    setImmediate(() => {
-      void stop();
-    });
+    reply.raw.once('finish', () => setImmediate(() => void stop()));
     return { ok: true };
   });
 
@@ -900,6 +926,10 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     : http.createServer();
 
   const attach = (server: http.Server | https.Server) => {
+    server.on('connection', (socket: Duplex) => {
+      allSockets.add(socket);
+      socket.once('close', () => allSockets.delete(socket));
+    });
     server.on('request', (req, res) => {
       app.routing(req, res);
     });
@@ -927,6 +957,11 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     new Promise<void>((resolve) => {
       server.close(() => resolve());
     });
+
+  const destroyAllSockets = () => {
+    for (const socket of allSockets) socket.destroy();
+    allSockets.clear();
+  };
 
   async function start(): Promise<void> {
     if (started) return;
@@ -959,10 +994,12 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     shares.revokeTemporaryOnShutdown();
     audit.flush();
     if (started) {
-      await closeServer(lanServer);
+      const closing = [closeServer(lanServer)];
       if (settings.bindAddress !== '127.0.0.1') {
-        await closeServer(loopServer);
+        closing.push(closeServer(loopServer));
       }
+      destroyAllSockets();
+      await Promise.all(closing);
       started = false;
     }
     await app.close();

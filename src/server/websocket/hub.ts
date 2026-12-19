@@ -4,7 +4,7 @@ import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import { DESKTOP_TOKEN_HEADER, SESSION_COOKIE_NAME } from '../../shared/constants.js';
 import type { CastSignalPayload, ServerWsMessage, WsRole } from '../../shared/ws-contract.js';
 import { WS_PATH } from '../../shared/ws-contract.js';
-import { isAllowedLanAddress, isLoopbackAddress, normalizeRemoteAddress } from '../network/private-ip.js';
+import { isAllowedLanAddress, isLoopbackAddress } from '../network/private-ip.js';
 import { safeEqual } from '../security/tokens.js';
 import type { SessionManager } from '../security/sessions.js';
 
@@ -79,16 +79,23 @@ export class WebSocketHub {
   }
 
   handleUpgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
+    socket.on('error', () => socket.destroy());
+    try {
+      this.upgrade(request, socket, head);
+    } catch {
+      rejectUpgrade(socket, 400, 'Bad Request');
+    }
+  }
+
+  private upgrade(request: IncomingMessage, socket: Duplex, head: Buffer): void {
     const url = new URL(request.url ?? '/', 'http://lanvault.local');
     if (url.pathname !== WS_PATH) {
       socket.destroy();
       return;
     }
 
-    const remote = normalizeRemoteAddress(request.socket.remoteAddress).normalized;
     if (!isAllowedLanAddress(request.socket.remoteAddress)) {
-      socket.write('HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+      rejectUpgrade(socket, 403, 'Forbidden');
       return;
     }
 
@@ -120,11 +127,8 @@ export class WebSocketHub {
         this.wss.emit('connection', lanWs, request);
       });
     } catch {
-      socket.write('HTTP/1.1 401 Unauthorized\r\nConnection: close\r\n\r\n');
-      socket.destroy();
+      rejectUpgrade(socket, 401, 'Unauthorized');
     }
-
-    void remote;
   }
 
   broadcastAll(message: ServerWsMessage): void {
@@ -302,12 +306,24 @@ export class WebSocketHub {
   }
 }
 
-function readCookie(header: string, name: string): string | undefined {
-  const parts = header.split(';');
-  for (const part of parts) {
-    const [key, ...rest] = part.trim().split('=');
-    if (key === name) {
-      return decodeURIComponent(rest.join('='));
+function rejectUpgrade(socket: Duplex, status: number, reason: string): void {
+  if (!socket.destroyed) {
+    socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+    socket.destroy();
+  }
+}
+
+export function readCookie(header: string, name: string): string | undefined {
+  for (const part of header.split(';')) {
+    const eq = part.indexOf('=');
+    if (eq === -1 || part.slice(0, eq).trim() !== name) {
+      continue;
+    }
+    const value = part.slice(eq + 1).trim();
+    try {
+      return decodeURIComponent(value);
+    } catch {
+      return undefined;
     }
   }
   return undefined;

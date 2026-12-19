@@ -243,19 +243,23 @@ export function App() {
             )}
           </div>
           {share.canUpload && (
-            <div className="mb-4 grid grid-cols-3 gap-2">
-              <label className="rounded-xl bg-blue-600 py-3 text-center text-sm">
+            <div className="mb-4 flex gap-2">
+              <label className="flex-1 rounded-xl bg-blue-600 py-3 text-center text-sm">
                 Upload
                 <input hidden type="file" multiple onChange={(event) => void uploadFiles(event.target.files, 'keep-both')} />
               </label>
-              <label className="rounded-xl bg-vault-800 py-3 text-center text-sm">
-                Overwrite
-                <input hidden type="file" multiple onChange={(event) => void uploadFiles(event.target.files, 'overwrite')} />
-              </label>
-              <label className="rounded-xl bg-vault-800 py-3 text-center text-sm">
-                Skip existing
-                <input hidden type="file" multiple onChange={(event) => void uploadFiles(event.target.files, 'skip')} />
-              </label>
+              {share.canDeleteRename && (
+                <label className="flex-1 rounded-xl bg-vault-800 py-3 text-center text-sm">
+                  Overwrite
+                  <input hidden type="file" multiple onChange={(event) => void uploadFiles(event.target.files, 'overwrite')} />
+                </label>
+              )}
+              {share.canList && (
+                <label className="flex-1 rounded-xl bg-vault-800 py-3 text-center text-sm">
+                  Skip existing
+                  <input hidden type="file" multiple onChange={(event) => void uploadFiles(event.target.files, 'skip')} />
+                </label>
+              )}
             </div>
           )}
           {share.permission === 'drop-box' && <p className="text-slate-400">This folder is upload-only. Existing files stay hidden.</p>}
