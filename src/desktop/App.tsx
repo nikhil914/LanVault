@@ -76,13 +76,18 @@ export function App() {
 
   const refresh = useCallback(async (current = boot) => {
     if (!current) return;
-    const next = await desktopFetch<DesktopState>(current, '/api/desktop/state');
+    const [next, qrInfo, nextClipboard, nextNotes, nextFirewall] = await Promise.all([
+      desktopFetch<DesktopState>(current, '/api/desktop/state'),
+      desktopFetch<{ dataUrl: string }>(current, '/api/desktop/qr'),
+      desktopFetch<ClipboardState>(current, '/api/desktop/clipboard'),
+      desktopFetch<NoteRecord[]>(current, '/api/desktop/notes'),
+      desktopFetch<{ createCommand: string; removeCommand: string; notes: string[] }>(current, '/api/desktop/firewall')
+    ]);
     setState(next);
-    const qrInfo = await desktopFetch<{ dataUrl: string }>(current, '/api/desktop/qr');
     setQr(qrInfo.dataUrl);
-    setClipboard(await desktopFetch<ClipboardState>(current, '/api/desktop/clipboard'));
-    setNotes(await desktopFetch<NoteRecord[]>(current, '/api/desktop/notes'));
-    setFirewall(await desktopFetch(current, '/api/desktop/firewall'));
+    setClipboard(nextClipboard);
+    setNotes(nextNotes);
+    setFirewall(nextFirewall);
   }, [boot]);
 
   useEffect(() => {

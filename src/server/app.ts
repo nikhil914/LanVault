@@ -13,6 +13,7 @@ import {
   DEFAULT_CHUNK_SIZE_BYTES,
   MAX_CHUNK_SIZE_BYTES,
   MAX_JSON_BODY_BYTES,
+  PAIRING_LONG_POLL_MS,
   SESSION_COOKIE_NAME
 } from '../shared/constants.js';
 import { AuthError, LanVaultError, NotFoundError } from '../shared/errors.js';
@@ -272,9 +273,13 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
 
   app.get('/api/pair/status/:requestId', async (request, reply) => {
     const { requestId } = request.params as { requestId: string };
-    const pending = sessions.getRequest(requestId);
+    const query = request.query as { wait?: string };
+    let pending = sessions.getRequest(requestId);
     if (pending.remoteIp !== request.lanRemoteIp) {
       throw new AuthError('Pairing request IP mismatch.', 403);
+    }
+    if (query.wait === '1' && pending.status === 'pending') {
+      pending = await sessions.waitForResolution(requestId, PAIRING_LONG_POLL_MS);
     }
     if (pending.status === 'approved') {
       const session = sessions.consumeApprovedSession(requestId, request.lanRemoteIp);
@@ -312,7 +317,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     const share = shares.get(shareId);
     assertList(share);
     const relativePath = query.path ?? '';
-    const entries = listShareDirectory(share, relativePath);
+    const entries = await listShareDirectory(share, relativePath);
     audit.record({
       action: 'VIEW',
       deviceId: session.deviceId,
@@ -910,6 +915,8 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
   const listen = (server: http.Server | https.Server, host: string, port: number) =>
     new Promise<void>((resolve, reject) => {
       server.once('error', reject);
+      server.keepAliveTimeout = 65_000;
+      server.headersTimeout = 70_000;
       server.listen(port, host, () => {
         server.off('error', reject);
         resolve();
@@ -950,6 +957,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     sessions.stopSweeper();
     shares.stopSweeper();
     shares.revokeTemporaryOnShutdown();
+    audit.flush();
     if (started) {
       await closeServer(lanServer);
       if (settings.bindAddress !== '127.0.0.1') {

@@ -36,6 +36,9 @@ export function App() {
   const [ws, setWs] = useState<WebSocket | null>(null);
 
   const token = useMemo(() => new URLSearchParams(location.search).get('t') ?? '', []);
+  const pairStarted = useMemo(() => ({ current: false }), []);
+
+  const [busy, setBusy] = useState('');
 
   async function api<T>(url: string, init?: RequestInit): Promise<T> {
     const response = await fetch(url, { credentials: 'include', ...init });
@@ -51,21 +54,36 @@ export function App() {
   }
 
   async function openShare(next: PublicShare, nextPath = '') {
-    setShare(next);
-    setPath(nextPath);
-    if (!next.canList) {
-      setEntries([]);
+    setBusy('Opening folder…');
+    setError('');
+    try {
+      setShare(next);
+      setPath(nextPath);
+      if (!next.canList) {
+        setEntries([]);
+        setScreen('browse');
+        return;
+      }
+      const body = await api<{ entries: DirectoryEntry[] }>(`/api/shares/${next.shareId}/list?path=${encodeURIComponent(nextPath)}`);
+      setEntries(body.entries);
       setScreen('browse');
-      return;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not open folder');
+    } finally {
+      setBusy('');
     }
-    const body = await api<{ entries: DirectoryEntry[] }>(`/api/shares/${next.shareId}/list?path=${encodeURIComponent(nextPath)}`);
-    setEntries(body.entries);
-    setScreen('browse');
   }
 
   useEffect(() => {
     void api('/api/session/me').then(() => loadShares()).catch(() => setScreen('pair'));
   }, []);
+
+  useEffect(() => {
+    if (token && screen === 'pair' && !pairStarted.current) {
+      pairStarted.current = true;
+      void pair();
+    }
+  }, [token]);
 
   useEffect(() => {
     if (screen === 'pair') return;
@@ -123,9 +141,10 @@ export function App() {
       return;
     }
     for (;;) {
-      const poll = await fetch(`/api/pair/status/${body.requestId}`, { credentials: 'include' });
+      const poll = await fetch(`/api/pair/status/${body.requestId}?wait=1`, { credentials: 'include' });
       const state = await poll.json() as { status: string };
       if (state.status === 'approved') {
+        setStatus('Approved. Opening shares…');
         await loadShares();
         return;
       }
@@ -133,7 +152,7 @@ export function App() {
         setStatus(`Pairing ${state.status}.`);
         return;
       }
-      await new Promise((resolve) => setTimeout(resolve, 1000));
+      setStatus('Waiting for approval on the PC…');
     }
   }
 
@@ -149,18 +168,23 @@ export function App() {
 
   async function uploadFiles(files: FileList | null, conflictMode: 'keep-both' | 'overwrite' | 'skip') {
     if (!share || !files) return;
-    for (const file of Array.from(files)) {
-      setProgress(`Uploading ${file.name}`);
-      await uploadFile({
-        shareId: share.shareId,
-        relativeDir: path,
-        file,
-        conflictMode,
-        onProgress: (sent, total) => setProgress(`${file.name} ${Math.round((sent / total) * 100)}%`)
-      });
+    setError('');
+    try {
+      for (const file of Array.from(files)) {
+        setProgress(`Uploading ${file.name}`);
+        await uploadFile({
+          shareId: share.shareId,
+          relativeDir: path,
+          file,
+          conflictMode,
+          onProgress: (sent, total) => setProgress(`${file.name} ${Math.round((sent / total) * 100)}%`)
+        });
+      }
+      setProgress('Upload complete');
+      if (share.canList) await openShare(share, path);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Upload failed');
     }
-    setProgress('Upload complete');
-    if (share.canList) await openShare(share, path);
   }
 
   if (screen === 'pair') {
@@ -192,6 +216,7 @@ export function App() {
         <button className="text-sm text-slate-300" onClick={() => { setShare(null); setScreen('shares'); }}>Shares</button>
       </header>
 
+      {busy && <div className="mx-4 mt-3 rounded-xl bg-vault-800 px-3 py-2 text-sm">{busy}</div>}
       {progress && <div className="mx-4 mt-3 rounded-xl bg-vault-800 px-3 py-2 text-sm">{progress}</div>}
       {error && <div className="mx-4 mt-3 rounded-xl bg-red-950 px-3 py-2 text-sm text-red-200">{error}</div>}
 

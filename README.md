@@ -21,7 +21,10 @@ The phone opens the pairing URL shown in the desktop console. Approve the device
 npm run pack:win
 ```
 
-The portable build is written to `release/LanVault-0.1.0-portable.exe`.
+This writes two Windows EXEs:
+
+- `release/LanVault-0.2.0-setup.exe` — installer
+- `release/LanVault-0.2.0-portable.exe` — portable app
 
 ## Firewall
 

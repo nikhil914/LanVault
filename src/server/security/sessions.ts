@@ -178,6 +178,30 @@ export class SessionManager extends EventEmitter {
     this.emit('devices-updated');
   }
 
+  waitForResolution(requestId: string, timeoutMs: number): Promise<PendingApproval> {
+    const current = this.getRequest(requestId);
+    if (current.status !== 'pending') {
+      return Promise.resolve(current);
+    }
+    return new Promise((resolve) => {
+      const finish = () => {
+        clearTimeout(timer);
+        this.off('approved', onApproved);
+        this.off('denied', onSettled);
+        this.off('expired', onSettled);
+        resolve(this.requests.get(requestId) ?? current);
+      };
+      const onSettled = (request: PendingApproval) => {
+        if (request.requestId === requestId) finish();
+      };
+      const onApproved = (_session: SessionRecord, request: PendingApproval) => onSettled(request);
+      const timer = setTimeout(finish, timeoutMs);
+      this.on('approved', onApproved);
+      this.on('denied', onSettled);
+      this.on('expired', onSettled);
+    });
+  }
+
   consumeApprovedSession(requestId: string, remoteIp: string): SessionRecord {
     const request = this.getRequest(requestId);
     if (request.status !== 'approved' || !request.sessionId) {

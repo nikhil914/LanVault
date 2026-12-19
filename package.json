@@ -1,6 +1,6 @@
 {
   "name": "lanvault",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "description": "Zero-cloud, LAN-only file sharing and continuity between a Windows PC and any smartphone browser.",
   "author": "LanVault",
@@ -21,7 +21,7 @@
     "test": "vitest run",
     "test:watch": "vitest",
     "typecheck": "tsc -p tsconfig.server.json --noEmit && tsc -p tsconfig.electron.json --noEmit && tsc -p tsconfig.ui.json --noEmit",
-    "pack:win": "npm run build && electron-builder --win portable"
+    "pack:win": "npm run build && electron-builder --win nsis portable"
   },
   "dependencies": {
     "@fastify/cookie": "^11.0.2",

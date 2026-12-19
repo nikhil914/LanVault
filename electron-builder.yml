@@ -9,6 +9,20 @@ extraMetadata:
   main: dist/electron/main.js
 win:
   target:
-    - portable
+    - target: nsis
+      arch:
+        - x64
+    - target: portable
+      arch:
+        - x64
+nsis:
+  artifactName: LanVault-${version}-setup.exe
+  oneClick: false
+  allowToChangeInstallationDirectory: true
+  createDesktopShortcut: true
+  createStartMenuShortcut: true
+  shortcutName: LanVault
+portable:
   artifactName: LanVault-${version}-portable.exe
+  unpackDirName: LanVault
 asar: true

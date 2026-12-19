@@ -13,6 +13,7 @@ export interface AuditQuery {
 export class AuditLog extends EventEmitter {
   private readonly filePath: string;
   private events: AuditEvent[];
+  private flushTimer: NodeJS.Timeout | null = null;
 
   constructor(dataDir: string) {
     super();
@@ -37,9 +38,26 @@ export class AuditLog extends EventEmitter {
     if (this.events.length > 10_000) {
       this.events = this.events.slice(-8_000);
     }
-    writeJsonAtomic(this.filePath, this.events);
+    this.scheduleFlush();
     this.emit('event', event);
     return event;
+  }
+
+  flush(): void {
+    if (this.flushTimer) {
+      clearTimeout(this.flushTimer);
+      this.flushTimer = null;
+    }
+    writeJsonAtomic(this.filePath, this.events);
+  }
+
+  private scheduleFlush(): void {
+    if (this.flushTimer) return;
+    this.flushTimer = setTimeout(() => {
+      this.flushTimer = null;
+      writeJsonAtomic(this.filePath, this.events);
+    }, 200);
+    this.flushTimer.unref();
   }
 
   query(query: AuditQuery = {}): AuditEvent[] {
@@ -70,6 +88,6 @@ export class AuditLog extends EventEmitter {
 
   clear(): void {
     this.events = [];
-    writeJsonAtomic(this.filePath, this.events);
+    this.flush();
   }
 }

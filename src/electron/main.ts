@@ -151,6 +151,7 @@ async function createWindow(): Promise<void> {
     minHeight: 700,
     backgroundColor: '#070b14',
     title: 'LanVault',
+    show: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
@@ -167,6 +168,11 @@ async function createWindow(): Promise<void> {
     }
   });
 
+  mainWindow.show();
+}
+
+async function loadDesktopUi(): Promise<void> {
+  if (!mainWindow) return;
   await mainWindow.loadURL(desktopUiUrl());
 }
 
@@ -247,8 +253,16 @@ app.whenReady().then(async () => {
   });
 
   registerIpc();
-  await startRuntime();
   await createWindow();
+  try {
+    await startRuntime();
+    await loadDesktopUi();
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    dialog.showErrorBox('LanVault could not start', `${message}\n\nClose any older LanVault window and try again.`);
+    quitting = true;
+    app.quit();
+  }
 
   tray = new Tray(trayIcon());
   refreshTray();

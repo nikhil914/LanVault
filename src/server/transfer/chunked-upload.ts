@@ -4,6 +4,7 @@ import fsp from 'node:fs/promises';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { Transform } from 'node:stream';
+import { hashPool } from '../workers/hash-pool.js';
 import {
   DEFAULT_CHUNK_SIZE_BYTES,
   MAX_CHUNK_SIZE_BYTES
@@ -31,6 +32,7 @@ export class ChunkedUploadManager extends EventEmitter {
   private readonly sessions = new Map<string, UploadSession>();
   private readonly startedAt = new Map<string, number>();
   private readonly bytesAtStart = new Map<string, number>();
+  private readonly locks = new Map<string, Promise<void>>();
 
   constructor(dataDir: string) {
     super();
@@ -156,47 +158,43 @@ export class ChunkedUploadManager extends EventEmitter {
 
     const chunkPath = this.chunkPath(upload.uploadId, input.index);
     const tempPath = `${chunkPath}.tmp`;
-    const hash = createHash('sha256');
+    const chunks: Buffer[] = [];
     let received = 0;
 
-    const hasher = new Transform({
-      transform(chunk, _encoding, callback) {
-        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    try {
+      for await (const piece of input.stream) {
+        const buffer = Buffer.isBuffer(piece) ? piece : Buffer.from(piece);
         received += buffer.length;
         if (received > expectedSize) {
-          callback(new LanVaultError('Chunk is larger than declared.', 400, 'BAD_CHUNK_SIZE'));
-          return;
+          throw new LanVaultError('Chunk is larger than declared.', 400, 'BAD_CHUNK_SIZE');
         }
-        hash.update(buffer);
-        callback(null, buffer);
+        chunks.push(buffer);
       }
-    });
-
-    try {
-      await pipeline(input.stream, hasher, fs.createWriteStream(tempPath));
     } catch (error) {
       await fsp.rm(tempPath, { force: true });
       throw error;
     }
 
     if (received !== expectedSize) {
-      await fsp.rm(tempPath, { force: true });
       throw new LanVaultError('Chunk size does not match the declared file size.', 400, 'BAD_CHUNK_SIZE');
     }
 
-    const digest = hash.digest('hex');
+    const body = Buffer.concat(chunks, received);
+    const digest = await hashPool.sha256(body);
     if (digest !== input.expectedSha256.toLowerCase()) {
-      await fsp.rm(tempPath, { force: true });
       throw new LanVaultError('Chunk checksum mismatch.', 400, 'CHECKSUM_MISMATCH');
     }
 
+    await fsp.writeFile(tempPath, body);
     await fsp.rename(tempPath, chunkPath);
-    if (!upload.receivedChunks.includes(input.index)) {
-      upload.receivedChunks.push(input.index);
-      upload.receivedChunks.sort((a, b) => a - b);
-    }
-    upload.updatedAt = Date.now();
-    this.persist(upload);
+    await this.withLock(upload.uploadId, async () => {
+      if (!upload.receivedChunks.includes(input.index)) {
+        upload.receivedChunks.push(input.index);
+        upload.receivedChunks.sort((a, b) => a - b);
+      }
+      upload.updatedAt = Date.now();
+      this.persist(upload);
+    });
     this.emitProgress(upload, 'active');
     return upload;
   }
@@ -237,13 +235,13 @@ export class ChunkedUploadManager extends EventEmitter {
 
     try {
       for (let i = 0; i < upload.totalChunks; i += 1) {
-        await new Promise<void>((resolve, reject) => {
-          const reader = fs.createReadStream(this.chunkPath(upload.uploadId, i));
-          reader.on('data', (chunk) => hash.update(chunk));
-          reader.on('error', reject);
-          reader.on('end', resolve);
-          reader.pipe(out, { end: false });
+        const hasher = new Transform({
+          transform(chunk, _encoding, callback) {
+            hash.update(chunk);
+            callback(null, chunk);
+          }
         });
+        await pipeline(fs.createReadStream(this.chunkPath(upload.uploadId, i)), hasher, out, { end: false });
       }
       await new Promise<void>((resolve, reject) => {
         out.end(() => resolve());
@@ -290,6 +288,21 @@ export class ChunkedUploadManager extends EventEmitter {
         void this.cleanupChunks(upload.uploadId);
         this.sessions.delete(upload.uploadId);
       }
+    }
+  }
+
+  private async withLock(uploadId: string, work: () => Promise<void>): Promise<void> {
+    const previous = this.locks.get(uploadId) ?? Promise.resolve();
+    let release: () => void = () => undefined;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    this.locks.set(uploadId, previous.then(() => current));
+    await previous;
+    try {
+      await work();
+    } finally {
+      release();
     }
   }
 
