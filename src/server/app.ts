@@ -24,9 +24,11 @@ import { ClipboardStore } from './clipboard/clipboard-store.js';
 import { defaultSettings, resolveServerOptions, type LanVaultServerOptions } from './config.js';
 import { buildFirewallPlan } from './firewall.js';
 import { createDesktopAuth, createMobileAuth, sessionCookieOptions } from './middleware/auth.js';
-import { lanOnlyHook } from './network/lan-filter.js';
+import { createLanOnlyHook } from './network/lan-filter.js';
+import { createNetworkPolicy } from './network/policy.js';
 import { assertBindableLanAddress, listLocalIpv4Adapters } from './network/adapters.js';
 import { isLoopbackAddress } from './network/private-ip.js';
+import { renderCertPage } from './cert-page.js';
 import { renderPairPage } from './pair-page.js';
 import { safeResolvePath, sanitizeFileName, toPosixRelative } from './security/safe-resolve-path.js';
 import { SessionManager } from './security/sessions.js';
@@ -113,6 +115,13 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
   });
   const clipboard = new ClipboardStore(resolved.dataDir);
   const hub = new WebSocketHub(sessions, desktopToken);
+  let networkPolicy = createNetworkPolicy(settings.bindAddress);
+  hub.setNetworkPolicy(networkPolicy);
+  const lanOnlyHook = createLanOnlyHook({
+    isAllowedRemote: (raw) => networkPolicy.isAllowedRemote(raw),
+    isAllowedHost: (host) => networkPolicy.isAllowedHost(host),
+    isAllowedOrigin: (origin) => networkPolicy.isAllowedOrigin(origin)
+  });
   hub.setCastEnabled(settings.windowCastEnabled);
 
   let tls: TlsMaterial | null = null;
@@ -266,6 +275,19 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
       decorateReply: !mobileRoot,
       wildcard: true,
       index: ['index.html']
+    });
+  }
+
+  if (tls) {
+    const material = tls;
+    app.get('/cert', async (_request, reply) => {
+      reply.type('text/html; charset=utf-8');
+      return renderCertPage(material.fingerprint);
+    });
+    app.get('/api/cert', async (_request, reply) => {
+      reply.header('Content-Type', 'application/x-x509-ca-cert');
+      reply.header('Content-Disposition', 'attachment; filename="lanvault.crt"');
+      return material.cert;
     });
   }
 
@@ -887,13 +909,16 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
 
   uploads.on('progress', (progress) => {
     const device = sessions.listDevices().find((item) => item.deviceId === progress.deviceId);
-    hub.broadcastAll({
-      type: 'transfer:progress',
+    const message = {
+      type: 'transfer:progress' as const,
       progress: {
         ...progress,
         deviceName: device?.deviceName ?? progress.deviceName
       }
-    });
+    };
+    // File names stay between the PC and the phone that sent them.
+    hub.broadcastDesktop(message);
+    hub.sendToDevice(progress.deviceId, message);
   });
   shares.on('updated', () => hub.broadcastAll({ type: 'shares:updated' }));
   audit.on('event', (event) => {
@@ -971,6 +996,8 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
   async function start(): Promise<void> {
     if (started) return;
     assertBindableLanAddress(settings.bindAddress);
+    networkPolicy = createNetworkPolicy(settings.bindAddress);
+    hub.setNetworkPolicy(networkPolicy);
     await app.ready();
     await listen(lanServer, settings.bindAddress, settings.port);
     const bound = lanServer.address();

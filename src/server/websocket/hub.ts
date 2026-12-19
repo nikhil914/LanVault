@@ -4,7 +4,8 @@ import { WebSocketServer, type RawData, type WebSocket } from 'ws';
 import { DESKTOP_TOKEN_HEADER, SESSION_COOKIE_NAME } from '../../shared/constants.js';
 import type { CastSignalPayload, ServerWsMessage, WsRole } from '../../shared/ws-contract.js';
 import { WS_PATH } from '../../shared/ws-contract.js';
-import { isAllowedLanAddress, isLoopbackAddress } from '../network/private-ip.js';
+import type { NetworkPolicy } from '../network/policy.js';
+import { isAllowedLanAddress, isLoopbackAddress, normalizeRemoteAddress } from '../network/private-ip.js';
 import { safeEqual } from '../security/tokens.js';
 import type { SessionManager } from '../security/sessions.js';
 
@@ -22,6 +23,7 @@ export class WebSocketHub {
   private readonly sessions: SessionManager;
   private desktopToken: string;
   private castEnabled = false;
+  private policy: NetworkPolicy | null = null;
   private castTargetDeviceId: string | null = null;
   private castWindowName: string | null = null;
   castAuditHandler: ((action: 'CAST_START' | 'CAST_STOP', windowName: string | null, deviceId: string | null) => void) | null =
@@ -30,7 +32,7 @@ export class WebSocketHub {
   constructor(sessions: SessionManager, desktopToken: string) {
     this.sessions = sessions;
     this.desktopToken = desktopToken;
-    this.wss = new WebSocketServer({ noServer: true });
+    this.wss = new WebSocketServer({ noServer: true, maxPayload: 1024 * 1024 });
     this.wss.on('connection', (socket: LanSocket) => {
       const meta = socket.lanMeta;
       if (!meta) {
@@ -61,6 +63,9 @@ export class WebSocketHub {
         }
       });
     });
+    this.sessions.on('pairing-rotated', () => {
+      this.broadcastDesktop({ type: 'pairing:rotated' });
+    });
     this.sessions.on('devices-updated', () => {
       this.broadcastDesktop({ type: 'devices:updated' });
     });
@@ -72,6 +77,10 @@ export class WebSocketHub {
 
   setDesktopToken(token: string): void {
     this.desktopToken = token;
+  }
+
+  setNetworkPolicy(policy: NetworkPolicy): void {
+    this.policy = policy;
   }
 
   setCastEnabled(enabled: boolean): void {
@@ -94,7 +103,15 @@ export class WebSocketHub {
       return;
     }
 
-    if (!isAllowedLanAddress(request.socket.remoteAddress)) {
+    const remoteAllowed = this.policy
+      ? this.policy.isAllowedRemote(request.socket.remoteAddress)
+      : isAllowedLanAddress(request.socket.remoteAddress);
+    if (!remoteAllowed) {
+      rejectUpgrade(socket, 403, 'Forbidden');
+      return;
+    }
+    const origin = typeof request.headers.origin === 'string' ? request.headers.origin : undefined;
+    if (this.policy && (!this.policy.isAllowedHost(request.headers.host) || !this.policy.isAllowedOrigin(origin))) {
       rejectUpgrade(socket, 403, 'Forbidden');
       return;
     }
@@ -115,8 +132,10 @@ export class WebSocketHub {
     const cookieHeader = request.headers.cookie ?? '';
     const sessionId = readCookie(cookieHeader, SESSION_COOKIE_NAME);
     try {
-      const session = this.sessions.getSession(sessionId);
-      this.sessions.touch(session.sessionId);
+      const session = this.sessions.touch(
+        sessionId ?? '',
+        normalizeRemoteAddress(request.socket.remoteAddress).normalized
+      );
       this.wss.handleUpgrade(request, socket, head, (ws) => {
         const lanWs = ws as LanSocket;
         lanWs.lanMeta = {
@@ -278,7 +297,7 @@ export class WebSocketHub {
     this.castAuditHandler?.('CAST_STOP', windowName, deviceId);
   }
 
-  private sendToDevice(deviceId: string, message: ServerWsMessage): void {
+  sendToDevice(deviceId: string, message: ServerWsMessage): void {
     for (const [socket, meta] of this.clients) {
       if (meta.deviceId === deviceId) {
         this.send(socket, message);
