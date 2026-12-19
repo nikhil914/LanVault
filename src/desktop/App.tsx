@@ -47,6 +47,10 @@ interface WindowSource {
   appIconDataUrl: string | null;
 }
 
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : 'Something went wrong.';
+}
+
 function formatBytes(value: number): string {
   if (value < 1024) return `${value} B`;
   if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
@@ -78,21 +82,54 @@ export function App() {
   const pcRef = useRef<RTCPeerConnection | null>(null);
   const streamRef = useRef<MediaStream | null>(null);
 
-  const refresh = useCallback(async (current = boot) => {
-    if (!current) return;
-    const [next, qrInfo, nextClipboard, nextNotes, nextFirewall] = await Promise.all([
+  const bootRef = useRef<DesktopBootstrap | null>(null);
+  const auditSearchRef = useRef(auditSearch);
+  const pendingIceRef = useRef<RTCIceCandidateInit[]>([]);
+  const refreshTimer = useRef<number | null>(null);
+  auditSearchRef.current = auditSearch;
+
+  const loadState = useCallback(async (current: DesktopBootstrap) => {
+    const [next, nextClipboard, nextNotes, nextFirewall] = await Promise.all([
       desktopFetch<DesktopState>(current, '/api/desktop/state'),
-      desktopFetch<{ dataUrl: string }>(current, '/api/desktop/qr'),
       desktopFetch<ClipboardState>(current, '/api/desktop/clipboard'),
       desktopFetch<NoteRecord[]>(current, '/api/desktop/notes'),
       desktopFetch<{ createCommand: string; removeCommand: string; notes: string[] }>(current, '/api/desktop/firewall')
     ]);
     setState(next);
-    setQr(qrInfo.dataUrl);
     setClipboard(nextClipboard);
     setNotes(nextNotes);
     setFirewall(nextFirewall);
-  }, [boot]);
+  }, []);
+
+  const loadQr = useCallback(async (current: DesktopBootstrap) => {
+    const qrInfo = await desktopFetch<{ dataUrl: string }>(current, '/api/desktop/qr');
+    setQr(qrInfo.dataUrl);
+  }, []);
+
+  /** Coalesces bursts of server events into one reload of the console state. */
+  const scheduleRefresh = useCallback(() => {
+    if (refreshTimer.current !== null) return;
+    refreshTimer.current = window.setTimeout(() => {
+      refreshTimer.current = null;
+      const current = bootRef.current;
+      if (current) void loadState(current).catch((err) => setError(errorText(err)));
+    }, 250);
+  }, [loadState]);
+
+  const refresh = useCallback(async () => {
+    const current = bootRef.current;
+    if (!current) return;
+    await Promise.all([loadState(current), loadQr(current)]);
+  }, [loadState, loadQr]);
+
+  useEffect(() => {
+    const onRejection = (event: PromiseRejectionEvent) => {
+      setError(errorText(event.reason));
+      event.preventDefault();
+    };
+    window.addEventListener('unhandledrejection', onRejection);
+    return () => window.removeEventListener('unhandledrejection', onRejection);
+  }, []);
 
   useEffect(() => {
     void (async () => {
@@ -104,77 +141,120 @@ export function App() {
               desktopToken: new URLSearchParams(window.location.search).get('desktopToken') ?? window.prompt('Desktop token') ?? ''
             };
         const nextBoot = { apiBase: info.apiBase, desktopToken: info.desktopToken };
+        bootRef.current = nextBoot;
         setBoot(nextBoot);
-        await refresh(nextBoot);
+        await Promise.all([loadState(nextBoot), loadQr(nextBoot)]);
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Failed to start desktop console.');
       }
     })();
-  }, [refresh]);
+  }, [loadState, loadQr]);
 
   useEffect(() => {
     if (!boot) return;
-    const ws = new WebSocket(desktopWsUrl(boot));
-    wsRef.current = ws;
-    ws.onmessage = (event) => {
-      const message = JSON.parse(String(event.data)) as ServerWsMessage;
-      if (message.type === 'pair:request' || message.type === 'devices:updated' || message.type === 'shares:updated' || message.type === 'pairing:rotated') {
-        void refresh(boot);
-      }
-      if (message.type === 'clipboard:updated') {
-        setClipboard({
-          text: message.text,
-          updatedAt: message.updatedAt,
-          source: message.source,
-          deviceId: null,
-          deviceName: message.deviceName
-        });
-        setClipText(message.text);
-      }
-      if (message.type === 'notes:updated') {
-        void desktopFetch<NoteRecord[]>(boot, '/api/desktop/notes').then(setNotes);
-      }
-      if (message.type === 'transfer:progress') {
-        const pct = message.progress.totalBytes ? Math.round((message.progress.bytesReceived / message.progress.totalBytes) * 100) : 0;
-        setProgress(`${message.progress.fileName}: ${pct}% · ${formatBytes(message.progress.speedBps)}/s`);
-      }
-      if (message.type === 'audit:event') {
-        void desktopFetch<{ events: AuditEvent[] }>(boot, `/api/desktop/audit?search=${encodeURIComponent(auditSearch)}`).then((body) => setAudit(body.events));
-      }
-      if (message.type === 'server:panic') {
-        setStopped(true);
-      }
-      if (message.type === 'cast:signal') {
-        void handleRemoteSignal(message.payload);
-      }
-      if (message.type === 'cast:state') {
-        if (!message.active) {
-          void stopCast(false);
-        } else if (message.windowName) {
-          setCasting({ windowName: message.windowName, deviceName: message.deviceName ?? 'Phone' });
+    let ws: WebSocket | null = null;
+    let closed = false;
+    let retry = 0;
+    let retryTimer: number | null = null;
+    let ping: number | null = null;
+
+    const connect = () => {
+      ws = new WebSocket(desktopWsUrl(boot));
+      wsRef.current = ws;
+      ws.onopen = () => {
+        retry = 0;
+        scheduleRefresh();
+      };
+      ws.onmessage = (event) => {
+        let message: ServerWsMessage;
+        try {
+          message = JSON.parse(String(event.data)) as ServerWsMessage;
+        } catch {
+          return;
         }
-      }
+        if (message.type === 'pair:request' || message.type === 'devices:updated' || message.type === 'shares:updated') {
+          scheduleRefresh();
+        }
+        if (message.type === 'pairing:rotated') {
+          scheduleRefresh();
+          void loadQr(boot);
+        }
+        if (message.type === 'clipboard:updated') {
+          setClipboard({
+            text: message.text,
+            updatedAt: message.updatedAt,
+            source: message.source,
+            deviceId: null,
+            deviceName: message.deviceName
+          });
+          setClipText(message.text);
+        }
+        if (message.type === 'notes:updated') {
+          void desktopFetch<NoteRecord[]>(boot, '/api/desktop/notes').then(setNotes);
+        }
+        if (message.type === 'transfer:progress') {
+          const pct = message.progress.totalBytes ? Math.round((message.progress.bytesReceived / message.progress.totalBytes) * 100) : 0;
+          setProgress(`${message.progress.fileName}: ${pct}% · ${formatBytes(message.progress.speedBps)}/s`);
+        }
+        if (message.type === 'audit:event') {
+          const search = auditSearchRef.current.trim().toLowerCase();
+          const row = message.event;
+          const haystack = [row.action, row.deviceName, row.remoteIp, row.target].filter(Boolean).join(' ').toLowerCase();
+          if (!search || haystack.includes(search)) {
+            setAudit((current) =>
+              [{ ...row, deviceId: null, shareId: null, detail: null } as AuditEvent, ...current].slice(0, 200)
+            );
+          }
+        }
+        if (message.type === 'server:panic') {
+          setStopped(true);
+        }
+        if (message.type === 'cast:signal') {
+          void handleRemoteSignal(message.payload).catch((err) => setError(errorText(err)));
+        }
+        if (message.type === 'cast:state') {
+          if (!message.active) {
+            void stopCast(false);
+          } else if (message.windowName) {
+            setCasting({ windowName: message.windowName, deviceName: message.deviceName ?? 'Phone' });
+          }
+        }
+      };
+      ws.onclose = () => {
+        if (ping !== null) window.clearInterval(ping);
+        if (closed) return;
+        retry += 1;
+        retryTimer = window.setTimeout(connect, Math.min(10_000, 500 * 2 ** Math.min(retry, 5)));
+      };
+      ping = window.setInterval(() => {
+        if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ping' }));
+      }, 15000);
     };
-    const ping = window.setInterval(() => {
-      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'ping' }));
-    }, 15000);
+
+    connect();
     return () => {
-      window.clearInterval(ping);
-      ws.close();
+      closed = true;
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      if (ping !== null) window.clearInterval(ping);
+      ws?.close();
     };
-  }, [boot, auditSearch, refresh]);
+    // handleRemoteSignal and stopCast only touch refs and state setters.
+  }, [boot, scheduleRefresh, loadQr]);
 
   useEffect(() => {
     if (!boot) return;
-    void desktopFetch<{ events: AuditEvent[] }>(boot, `/api/desktop/audit?search=${encodeURIComponent(auditSearch)}`).then((body) => setAudit(body.events));
+    const timer = window.setTimeout(() => {
+      void desktopFetch<{ events: AuditEvent[] }>(boot, `/api/desktop/audit?search=${encodeURIComponent(auditSearch)}`).then((body) => setAudit(body.events));
+    }, 200);
+    return () => window.clearTimeout(timer);
   }, [boot, auditSearch]);
 
   useEffect(() => {
     return window.lanvault?.onHostEvent((event) => {
-      if (event.type === 'pair-request' || event.type === 'audit') void refresh();
+      if (event.type === 'pair-request') scheduleRefresh();
       if (event.type === 'stop-cast') void stopCast();
     });
-  }, [refresh]);
+  }, [scheduleRefresh]);
 
   useEffect(() => {
     if (tab !== 'settings' || !window.lanvault) return;
@@ -182,6 +262,7 @@ export function App() {
   }, [tab]);
 
   const pending = state?.pending[0] ?? null;
+  const pendingCount = state?.pending.length ?? 0;
 
   async function addShare(folderPath: string, permission: DesktopShare['permission'], allowDeleteRename: boolean, expiresInMinutes: number | null) {
     if (!boot) return;
@@ -197,9 +278,17 @@ export function App() {
     if (!pc) return;
     if (payload.kind === 'answer' && payload.sdp) {
       await pc.setRemoteDescription({ type: 'answer', sdp: payload.sdp });
+      // Candidates that arrived before the answer can only be added now.
+      for (const candidate of pendingIceRef.current.splice(0)) {
+        await pc.addIceCandidate(candidate);
+      }
     }
     if (payload.kind === 'ice' && payload.candidate) {
-      await pc.addIceCandidate(payload.candidate);
+      if (pc.remoteDescription) {
+        await pc.addIceCandidate(payload.candidate);
+      } else {
+        pendingIceRef.current.push(payload.candidate);
+      }
     }
     if (payload.kind === 'quality' && payload.quality) {
       setQuality(payload.quality);
@@ -241,6 +330,7 @@ export function App() {
   }
 
   async function stopCast(notify = true) {
+    pendingIceRef.current = [];
     streamRef.current?.getTracks().forEach((track) => track.stop());
     streamRef.current = null;
     pcRef.current?.close();
@@ -673,6 +763,7 @@ export function App() {
         <div className="fixed inset-0 flex items-center justify-center bg-black/70 p-4">
           <div className="w-full max-w-lg rounded-2xl bg-vault-800 p-6">
             <h2 className="text-xl font-semibold">Approve this phone?</h2>
+            {pendingCount > 1 && <p className="mt-1 text-sm text-slate-400">{pendingCount - 1} more waiting after this one.</p>}
             <p className="mt-3 text-slate-300">{pending.deviceName}</p>
             <p className="text-sm text-slate-400">{pending.remoteIp}</p>
             <p className="mt-2 break-all text-xs text-slate-500">{pending.userAgent}</p>
