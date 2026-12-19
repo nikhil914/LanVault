@@ -1,21 +1,19 @@
 import { createHash } from 'node:crypto';
+import { EventEmitter } from 'node:events';
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
-import { pipeline } from 'node:stream/promises';
-import { Transform } from 'node:stream';
-import { hashPool } from '../workers/hash-pool.js';
-import {
-  DEFAULT_CHUNK_SIZE_BYTES,
-  MAX_CHUNK_SIZE_BYTES
-} from '../../shared/constants.js';
+import { DEFAULT_CHUNK_SIZE_BYTES, MAX_CHUNK_SIZE_BYTES } from '../../shared/constants.js';
 import { ConflictError, LanVaultError, NotFoundError, PathSecurityError, PermissionError } from '../../shared/errors.js';
-import { canDeleteRename, canList } from '../shares/permissions.js';
 import type { ConflictMode, SessionRecord, ShareRecord, TransferProgressEvent, UploadSession } from '../../shared/types.js';
-import { EventEmitter } from 'node:events';
 import { safeResolvePath, sanitizeFileName } from '../security/safe-resolve-path.js';
 import { randomUuid } from '../security/tokens.js';
+import { canDeleteRename, canList } from '../shares/permissions.js';
 import { ensureDir, readJsonFile, writeJsonAtomic } from '../store/persist.js';
+
+export const STALE_UPLOAD_MS = 24 * 60 * 60 * 1000;
+const SWEEP_INTERVAL_MS = 60 * 60 * 1000;
+const PARTIAL_PREFIX = '.lanvault-partial-';
 
 export interface UploadInitInput {
   share: ShareRecord;
@@ -28,18 +26,45 @@ export interface UploadInitInput {
   resumeUploadId?: string;
 }
 
+type ShareLookup = (shareId: string) => ShareRecord | null;
+
+/**
+ * Chunked uploads write every chunk straight into one preallocated partial
+ * file next to its destination, so completing an upload is a rename rather
+ * than a second full copy of the data.
+ */
 export class ChunkedUploadManager extends EventEmitter {
   private readonly uploadsDir: string;
   private readonly sessions = new Map<string, UploadSession>();
-  private readonly startedAt = new Map<string, number>();
-  private readonly bytesAtStart = new Map<string, number>();
+  private readonly startedAt = new Map<string, { at: number; bytes: number }>();
   private readonly locks = new Map<string, Promise<void>>();
+  private readonly completions = new Map<string, Promise<{ storedName: string; absolutePath: string }>>();
+  private sweeper: NodeJS.Timeout | null = null;
+  private shareLookup: ShareLookup = () => null;
 
   constructor(dataDir: string) {
     super();
     this.uploadsDir = path.join(dataDir, 'uploads');
     ensureDir(this.uploadsDir);
     this.restore();
+  }
+
+  setShareLookup(lookup: ShareLookup): void {
+    this.shareLookup = lookup;
+  }
+
+  startSweeper(): void {
+    if (this.sweeper) return;
+    void this.sweepStale();
+    this.sweeper = setInterval(() => void this.sweepStale(), SWEEP_INTERVAL_MS);
+    this.sweeper.unref();
+  }
+
+  stopSweeper(): void {
+    if (this.sweeper) {
+      clearInterval(this.sweeper);
+      this.sweeper = null;
+    }
   }
 
   get(uploadId: string, sessionId: string): UploadSession {
@@ -63,11 +88,13 @@ export class ChunkedUploadManager extends EventEmitter {
     if (input.conflictMode === 'skip' && !canList(input.share)) {
       throw new PermissionError('Upload-only folders always keep both files.');
     }
+    if (input.sha256 !== undefined && !/^[a-f0-9]{64}$/i.test(input.sha256)) {
+      throw new LanVaultError('File SHA-256 must be 64 hex characters.', 400, 'BAD_CHECKSUM');
+    }
 
     const originalName = sanitizeFileName(input.fileName);
     const parent = safeResolvePath(input.share, input.relativeDir || '', { mustExist: true });
-    const parentStat = fs.statSync(parent);
-    if (!parentStat.isDirectory()) {
+    if (!fs.statSync(parent).isDirectory()) {
       throw new PathSecurityError('Upload destination is not a directory.');
     }
 
@@ -77,62 +104,52 @@ export class ChunkedUploadManager extends EventEmitter {
         existing &&
         existing.sessionId === input.session.sessionId &&
         existing.shareId === input.share.shareId &&
+        existing.relativeDir === (input.relativeDir || '') &&
         existing.originalName === originalName &&
         existing.size === input.size &&
-        existing.status === 'active'
+        existing.status === 'active' &&
+        fs.existsSync(this.partialPath(parent, existing.uploadId))
       ) {
         return existing;
       }
     }
 
-    const destinationName = this.resolveDestinationName(parent, originalName, input.conflictMode);
-    if (destinationName === null) {
-      const skipped: UploadSession = {
-        uploadId: randomUuid(),
-        sessionId: input.session.sessionId,
-        deviceId: input.session.deviceId,
-        shareId: input.share.shareId,
-        relativeDir: input.relativeDir || '',
-        originalName,
-        storedName: originalName,
-        size: input.size,
-        chunkSize: DEFAULT_CHUNK_SIZE_BYTES,
-        totalChunks: Math.max(1, Math.ceil(input.size / DEFAULT_CHUNK_SIZE_BYTES) || 1),
-        receivedChunks: [],
-        sha256: input.sha256,
-        conflictMode: input.conflictMode,
-        createdAt: Date.now(),
-        updatedAt: Date.now(),
-        status: 'skipped'
-      };
-      return skipped;
-    }
-
     const totalChunks = input.size === 0 ? 1 : Math.ceil(input.size / DEFAULT_CHUNK_SIZE_BYTES);
-    const upload: UploadSession = {
+    const base = {
       uploadId: randomUuid(),
       sessionId: input.session.sessionId,
       deviceId: input.session.deviceId,
       shareId: input.share.shareId,
       relativeDir: input.relativeDir || '',
       originalName,
-      storedName: destinationName,
       size: input.size,
       chunkSize: DEFAULT_CHUNK_SIZE_BYTES,
       totalChunks,
-      receivedChunks: [],
-      sha256: input.sha256,
+      receivedChunks: [] as number[],
+      sha256: input.sha256?.toLowerCase(),
       conflictMode: input.conflictMode,
       createdAt: Date.now(),
-      updatedAt: Date.now(),
-      status: 'active'
+      updatedAt: Date.now()
     };
 
+    const destinationName = this.resolveDestinationName(parent, originalName, input.conflictMode);
+    if (destinationName === null) {
+      return { ...base, storedName: originalName, status: 'skipped' };
+    }
+
+    assertFreeSpace(parent, input.size);
+    const upload: UploadSession = { ...base, storedName: destinationName, status: 'active' };
+    const partial = this.partialPath(parent, upload.uploadId);
+    const fd = fs.openSync(partial, 'w');
+    try {
+      fs.ftruncateSync(fd, input.size);
+    } finally {
+      fs.closeSync(fd);
+    }
+
     this.sessions.set(upload.uploadId, upload);
-    ensureDir(this.chunkDir(upload.uploadId));
     this.persist(upload);
-    this.startedAt.set(upload.uploadId, Date.now());
-    this.bytesAtStart.set(upload.uploadId, 0);
+    this.startedAt.set(upload.uploadId, { at: Date.now(), bytes: 0 });
     return upload;
   }
 
@@ -141,8 +158,7 @@ export class ChunkedUploadManager extends EventEmitter {
     sessionId: string;
     index: number;
     expectedSha256: string;
-    stream: NodeJS.ReadableStream;
-    contentLength?: number;
+    body: Buffer;
   }): Promise<UploadSession> {
     const upload = this.get(input.uploadId, input.sessionId);
     if (upload.status !== 'active') {
@@ -154,46 +170,26 @@ export class ChunkedUploadManager extends EventEmitter {
     if (!/^[a-f0-9]{64}$/i.test(input.expectedSha256)) {
       throw new LanVaultError('Chunk SHA-256 header is required.', 400, 'BAD_CHECKSUM');
     }
-
     const expectedSize = this.expectedChunkSize(upload, input.index);
-    if (input.contentLength !== undefined && input.contentLength !== expectedSize) {
-      throw new LanVaultError('Chunk size does not match the declared file size.', 400, 'BAD_CHUNK_SIZE');
-    }
     if (expectedSize > MAX_CHUNK_SIZE_BYTES) {
       throw new LanVaultError('Chunk exceeds the maximum allowed size.', 413, 'CHUNK_TOO_LARGE');
     }
-
-    const chunkPath = this.chunkPath(upload.uploadId, input.index);
-    const tempPath = `${chunkPath}.tmp`;
-    const chunks: Buffer[] = [];
-    let received = 0;
-
-    try {
-      for await (const piece of input.stream) {
-        const buffer = Buffer.isBuffer(piece) ? piece : Buffer.from(piece);
-        received += buffer.length;
-        if (received > expectedSize) {
-          throw new LanVaultError('Chunk is larger than declared.', 400, 'BAD_CHUNK_SIZE');
-        }
-        chunks.push(buffer);
-      }
-    } catch (error) {
-      await fsp.rm(tempPath, { force: true });
-      throw error;
-    }
-
-    if (received !== expectedSize) {
+    if (input.body.length !== expectedSize) {
       throw new LanVaultError('Chunk size does not match the declared file size.', 400, 'BAD_CHUNK_SIZE');
     }
-
-    const body = Buffer.concat(chunks, received);
-    const digest = await hashPool.sha256(body);
+    const digest = createHash('sha256').update(input.body).digest('hex');
     if (digest !== input.expectedSha256.toLowerCase()) {
       throw new LanVaultError('Chunk checksum mismatch.', 400, 'CHECKSUM_MISMATCH');
     }
 
-    await fsp.writeFile(tempPath, body);
-    await fsp.rename(tempPath, chunkPath);
+    const partial = this.partialFor(upload);
+    const handle = await fsp.open(partial, 'r+');
+    try {
+      await handle.write(input.body, 0, input.body.length, input.index * upload.chunkSize);
+    } finally {
+      await handle.close();
+    }
+
     await this.withLock(upload.uploadId, async () => {
       if (!upload.receivedChunks.includes(input.index)) {
         upload.receivedChunks.push(input.index);
@@ -206,95 +202,128 @@ export class ChunkedUploadManager extends EventEmitter {
     return upload;
   }
 
-  async complete(input: {
-    upload: UploadSession;
-    share: ShareRecord;
-  }): Promise<{ storedName: string; absolutePath: string }> {
+  complete(input: { upload: UploadSession; share: ShareRecord }): Promise<{ storedName: string; absolutePath: string }> {
     const upload = input.upload;
     if (upload.status === 'skipped') {
-      return { storedName: upload.storedName, absolutePath: '' };
+      return Promise.resolve({ storedName: upload.storedName, absolutePath: '' });
+    }
+    // A second tap on "complete" waits for the first one instead of racing it.
+    const running = this.completions.get(upload.uploadId);
+    if (running) return running;
+    const work = this.finish(upload, input.share).finally(() => this.completions.delete(upload.uploadId));
+    this.completions.set(upload.uploadId, work);
+    return work;
+  }
+
+  private async finish(upload: UploadSession, share: ShareRecord): Promise<{ storedName: string; absolutePath: string }> {
+    const parent = safeResolvePath(share, upload.relativeDir || '', { mustExist: true });
+    if (upload.status === 'completed') {
+      return { storedName: upload.storedName, absolutePath: path.join(parent, upload.storedName) };
     }
     if (upload.status !== 'active') {
       throw new ConflictError('Upload is not active.');
     }
-    if (upload.receivedChunks.length !== upload.totalChunks) {
+    const missing = Array.from({ length: upload.totalChunks }, (_, i) => i).some((i) => !upload.receivedChunks.includes(i));
+    if (missing) {
       throw new LanVaultError('Upload is missing chunks.', 409, 'INCOMPLETE_UPLOAD');
     }
-    for (let i = 0; i < upload.totalChunks; i += 1) {
-      if (!upload.receivedChunks.includes(i) || !fs.existsSync(this.chunkPath(upload.uploadId, i))) {
-        throw new LanVaultError('Upload is missing chunks.', 409, 'INCOMPLETE_UPLOAD');
+
+    const partial = this.partialPath(parent, upload.uploadId);
+    if (!fs.existsSync(partial)) {
+      throw new LanVaultError('Upload data is missing. Start the upload again.', 409, 'INCOMPLETE_UPLOAD');
+    }
+    if (upload.sha256) {
+      const digest = await hashFile(partial);
+      if (digest !== upload.sha256) {
+        await this.discard(upload);
+        throw new LanVaultError('File checksum mismatch.', 400, 'CHECKSUM_MISMATCH');
       }
     }
 
-    const parent = safeResolvePath(input.share, upload.relativeDir || '', { mustExist: true });
-    const finalPath = safeResolvePath(input.share, path.posix.join(upload.relativeDir || '', upload.storedName), {
-      forCreate: true
-    });
-    if (path.dirname(finalPath).toLowerCase() !== parent.toLowerCase() && process.platform === 'win32') {
-      if (path.dirname(finalPath) !== parent) {
-        throw new PathSecurityError('Upload destination escaped the target directory.');
-      }
+    // The destination may have changed while the upload ran.
+    let storedName = upload.storedName;
+    if (upload.conflictMode !== 'overwrite' && fs.existsSync(path.join(parent, storedName))) {
+      storedName = this.resolveDestinationName(parent, upload.originalName, 'keep-both') ?? storedName;
     }
-
-    const partialPath = path.join(parent, `.lanvault-partial-${upload.uploadId}`);
-    const hash = createHash('sha256');
-    const out = fs.createWriteStream(partialPath);
-
-    try {
-      for (let i = 0; i < upload.totalChunks; i += 1) {
-        const hasher = new Transform({
-          transform(chunk, _encoding, callback) {
-            hash.update(chunk);
-            callback(null, chunk);
-          }
-        });
-        await pipeline(fs.createReadStream(this.chunkPath(upload.uploadId, i)), hasher, out, { end: false });
-      }
-      await new Promise<void>((resolve, reject) => {
-        out.end(() => resolve());
-        out.on('error', reject);
-      });
-    } catch (error) {
-      out.destroy();
-      await fsp.rm(partialPath, { force: true });
-      throw error;
-    }
-
-    const digest = hash.digest('hex');
-    if (upload.sha256 && upload.sha256.toLowerCase() !== digest) {
-      await fsp.rm(partialPath, { force: true });
-      throw new LanVaultError('File checksum mismatch.', 400, 'CHECKSUM_MISMATCH');
+    const finalPath = safeResolvePath(share, path.posix.join(upload.relativeDir || '', storedName), { forCreate: true });
+    if (path.dirname(finalPath).toLowerCase() !== parent.toLowerCase()) {
+      throw new PathSecurityError('Upload destination escaped the target directory.');
     }
 
     if (upload.conflictMode === 'overwrite' && fs.existsSync(finalPath)) {
+      if (fs.statSync(finalPath).isDirectory()) {
+        throw new ConflictError('A folder with that name already exists.');
+      }
       await fsp.rm(finalPath, { force: true });
     }
-    await fsp.rename(partialPath, finalPath);
+    await fsp.rename(partial, finalPath);
+    upload.storedName = storedName;
     upload.status = 'completed';
     upload.updatedAt = Date.now();
-    this.persist(upload);
     this.emitProgress(upload, 'completed');
-    await this.cleanupChunks(upload.uploadId);
-    return { storedName: upload.storedName, absolutePath: finalPath };
+    this.sessions.delete(upload.uploadId);
+    this.startedAt.delete(upload.uploadId);
+    await fsp.rm(this.metaDir(upload.uploadId), { recursive: true, force: true });
+    return { storedName, absolutePath: finalPath };
   }
 
   async abort(uploadId: string, sessionId: string): Promise<void> {
     const upload = this.get(uploadId, sessionId);
     upload.status = 'aborted';
-    this.persist(upload);
     this.emitProgress(upload, 'aborted');
-    this.sessions.delete(uploadId);
-    await this.cleanupChunks(uploadId);
-    await fsp.rm(this.metaPath(uploadId), { force: true });
+    await this.discard(upload);
   }
 
   abortAllForSession(sessionId: string): void {
-    for (const upload of this.sessions.values()) {
+    for (const upload of [...this.sessions.values()]) {
       if (upload.sessionId === sessionId && upload.status === 'active') {
         upload.status = 'aborted';
-        void this.cleanupChunks(upload.uploadId);
-        this.sessions.delete(upload.uploadId);
+        this.emitProgress(upload, 'aborted');
+        void this.discard(upload);
       }
+    }
+  }
+
+  /** Removes uploads nobody has touched for a day, and leftovers from older versions. */
+  async sweepStale(now = Date.now()): Promise<void> {
+    let names: string[] = [];
+    try {
+      names = await fsp.readdir(this.uploadsDir);
+    } catch {
+      return;
+    }
+    for (const uploadId of names) {
+      const live = this.sessions.get(uploadId);
+      if (live) {
+        if (now - live.updatedAt > STALE_UPLOAD_MS) {
+          live.status = 'aborted';
+          await this.discard(live);
+        }
+        continue;
+      }
+      const meta = readJsonFile<UploadSession | null>(path.join(this.metaDir(uploadId), 'meta.json'), null);
+      if (meta) {
+        this.removePartial(meta);
+      }
+      await fsp.rm(this.metaDir(uploadId), { recursive: true, force: true });
+    }
+  }
+
+  private async discard(upload: UploadSession): Promise<void> {
+    this.sessions.delete(upload.uploadId);
+    this.startedAt.delete(upload.uploadId);
+    this.removePartial(upload);
+    await fsp.rm(this.metaDir(upload.uploadId), { recursive: true, force: true });
+  }
+
+  private removePartial(upload: UploadSession): void {
+    const share = this.shareLookup(upload.shareId);
+    if (!share) return;
+    try {
+      const parent = safeResolvePath(share, upload.relativeDir || '', { mustExist: true });
+      fs.rmSync(this.partialPath(parent, upload.uploadId), { force: true });
+    } catch {
+      // The folder is gone or no longer shared; nothing to clean.
     }
   }
 
@@ -304,18 +333,21 @@ export class ChunkedUploadManager extends EventEmitter {
     const current = new Promise<void>((resolve) => {
       release = resolve;
     });
-    this.locks.set(uploadId, previous.then(() => current));
+    const chained = previous.then(() => current);
+    this.locks.set(uploadId, chained);
     await previous;
     try {
       await work();
     } finally {
       release();
+      if (this.locks.get(uploadId) === chained) {
+        this.locks.delete(uploadId);
+      }
     }
   }
 
   private resolveDestinationName(parent: string, originalName: string, mode: ConflictMode): string | null {
-    const target = path.join(parent, originalName);
-    if (!fs.existsSync(target)) {
+    if (!fs.existsSync(path.join(parent, originalName))) {
       return originalName;
     }
     if (mode === 'skip') {
@@ -348,9 +380,9 @@ export class ChunkedUploadManager extends EventEmitter {
 
   private emitProgress(upload: UploadSession, status: TransferProgressEvent['status']): void {
     const bytesReceived = upload.receivedChunks.reduce((sum, index) => sum + this.expectedChunkSize(upload, index), 0);
-    const started = this.startedAt.get(upload.uploadId) ?? upload.createdAt;
-    const elapsedSec = Math.max((Date.now() - started) / 1000, 0.001);
-    const speedBps = bytesReceived / elapsedSec;
+    const start = this.startedAt.get(upload.uploadId) ?? { at: upload.createdAt, bytes: 0 };
+    const elapsedSec = Math.max((Date.now() - start.at) / 1000, 0.001);
+    const speedBps = Math.max(bytesReceived - start.bytes, 0) / elapsedSec;
     const remaining = Math.max(upload.size - bytesReceived, 0);
     const event: TransferProgressEvent = {
       uploadId: upload.uploadId,
@@ -367,34 +399,60 @@ export class ChunkedUploadManager extends EventEmitter {
     this.emit('progress', event);
   }
 
-  private chunkDir(uploadId: string): string {
+  private partialFor(upload: UploadSession): string {
+    const share = this.shareLookup(upload.shareId);
+    if (!share) {
+      throw new NotFoundError('Share not found.');
+    }
+    const parent = safeResolvePath(share, upload.relativeDir || '', { mustExist: true });
+    const partial = this.partialPath(parent, upload.uploadId);
+    if (!fs.existsSync(partial)) {
+      throw new LanVaultError('Upload data is missing. Start the upload again.', 409, 'INCOMPLETE_UPLOAD');
+    }
+    return partial;
+  }
+
+  private partialPath(parent: string, uploadId: string): string {
+    return path.join(parent, `${PARTIAL_PREFIX}${uploadId}`);
+  }
+
+  private metaDir(uploadId: string): string {
     return path.join(this.uploadsDir, uploadId);
   }
 
-  private chunkPath(uploadId: string, index: number): string {
-    return path.join(this.chunkDir(uploadId), `chunk-${String(index).padStart(6, '0')}.part`);
-  }
-
-  private metaPath(uploadId: string): string {
-    return path.join(this.chunkDir(uploadId), 'meta.json');
-  }
-
   private persist(upload: UploadSession): void {
-    ensureDir(this.chunkDir(upload.uploadId));
-    writeJsonAtomic(this.metaPath(upload.uploadId), upload);
+    ensureDir(this.metaDir(upload.uploadId));
+    writeJsonAtomic(path.join(this.metaDir(upload.uploadId), 'meta.json'), upload);
   }
 
   private restore(): void {
     if (!fs.existsSync(this.uploadsDir)) return;
     for (const uploadId of fs.readdirSync(this.uploadsDir)) {
-      const meta = readJsonFile<UploadSession | null>(this.metaPath(uploadId), null);
+      const meta = readJsonFile<UploadSession | null>(path.join(this.metaDir(uploadId), 'meta.json'), null);
       if (meta && meta.status === 'active') {
         this.sessions.set(meta.uploadId, meta);
       }
     }
   }
+}
 
-  private async cleanupChunks(uploadId: string): Promise<void> {
-    await fsp.rm(this.chunkDir(uploadId), { recursive: true, force: true });
+function assertFreeSpace(dir: string, bytes: number): void {
+  if (bytes === 0 || typeof fs.statfsSync !== 'function') return;
+  try {
+    const stats = fs.statfsSync(dir);
+    const free = Number(stats.bavail) * Number(stats.bsize);
+    if (free < bytes) {
+      throw new LanVaultError('Not enough free space on the PC for this file.', 507, 'INSUFFICIENT_STORAGE');
+    }
+  } catch (error) {
+    if (error instanceof LanVaultError) throw error;
   }
+}
+
+async function hashFile(filePath: string): Promise<string> {
+  const hash = createHash('sha256');
+  for await (const chunk of fs.createReadStream(filePath, { highWaterMark: 1024 * 1024 })) {
+    hash.update(chunk as Buffer);
+  }
+  return hash.digest('hex');
 }

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { MAX_PATH_LENGTH, MAX_URL_DECODE_PASSES } from '../../shared/constants.js';
+import { MAX_FILENAME_LENGTH, MAX_PATH_LENGTH } from '../../shared/constants.js';
 import { NotFoundError, PathSecurityError } from '../../shared/errors.js';
 
 export interface SafeResolveOptions {
@@ -19,44 +19,19 @@ export interface ShareRootRef {
 
 const WINDOWS_RESERVED = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\..*)?$/i;
 
-export function iterativeUrlDecode(input: string, maxPasses = MAX_URL_DECODE_PASSES): string {
+/**
+ * Paths arrive already decoded once by the HTTP layer. They are not decoded
+ * again: a second pass would turn a real file name such as "50% off.pdf" or
+ * "a%2Fb.txt" into something else. Percent signs are treated as literal text.
+ */
+function checkRawInput(input: unknown): string {
   if (typeof input !== 'string') {
     throw new PathSecurityError('Path must be a string.');
   }
   if (input.length > MAX_PATH_LENGTH) {
     throw new PathSecurityError('Path exceeds maximum length.');
   }
-
-  let current = input;
-  for (let pass = 0; pass < maxPasses; pass += 1) {
-    let next: string;
-    try {
-      next = decodeURIComponent(current);
-    } catch {
-      throw new PathSecurityError('Malformed URL encoding in path.');
-    }
-    if (next === current) {
-      return current;
-    }
-    current = next;
-    if (current.length > MAX_PATH_LENGTH) {
-      throw new PathSecurityError('Path exceeds maximum length.');
-    }
-  }
-
-  try {
-    const extra = decodeURIComponent(current);
-    if (extra !== current) {
-      throw new PathSecurityError('URL encoding depth exceeds the allowed limit.');
-    }
-  } catch (error) {
-    if (error instanceof PathSecurityError) {
-      throw error;
-    }
-    throw new PathSecurityError('Malformed URL encoding in path.');
-  }
-
-  return current;
+  return input;
 }
 
 function stripTrailingSeparators(value: string): string {
@@ -255,7 +230,7 @@ function resolveInsideShare(
     throw new PathSecurityError('Share is missing a canonical root.');
   }
 
-  const decoded = iterativeUrlDecode(relativeSubpath ?? '');
+  const decoded = checkRawInput(relativeSubpath ?? '');
   if (decoded === '' || decoded === '.' || decoded === './' || decoded === '.\\') {
     return canonicalRoot;
   }
@@ -302,12 +277,12 @@ export function toPosixRelative(canonicalRoot: string, absolutePath: string): st
 }
 
 export function sanitizeFileName(name: string): string {
-  const decoded = iterativeUrlDecode(name);
+  const decoded = checkRawInput(name);
   if (decoded.includes('/') || decoded.includes('\\') || decoded.includes('\0') || decoded.includes(':')) {
     throw new PathSecurityError('File name must not contain path separators.');
   }
   assertSafeSegment(decoded);
-  if (decoded.length > 240) {
+  if (decoded.length > MAX_FILENAME_LENGTH) {
     throw new PathSecurityError('File name is too long.');
   }
   return decoded;
