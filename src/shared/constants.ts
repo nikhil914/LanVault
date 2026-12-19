@@ -1,5 +1,5 @@
 export const APP_NAME = 'LanVault';
-export const APP_VERSION = '0.2.2';
+export const APP_VERSION = '0.2.3';
 
 export const DEFAULT_PORT = 47821;
 export const DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
@@ -13,7 +13,10 @@ export const PAIRING_REQUEST_TTL_MS = 5 * 60 * 1000;
 export const PAIRING_LONG_POLL_MS = 20_000;
 export const UPLOAD_CONCURRENCY = 4;
 export const PIN_LENGTH = 6;
-export const MAX_PIN_ATTEMPTS = 8;
+export const PIN_ATTEMPTS_PER_IP = 5;
+export const PIN_FAILURES_BEFORE_ROTATE = 20;
+export const MAX_PENDING_PAIRING_REQUESTS = 10;
+export const MAX_PENDING_PAIRING_PER_IP = 3;
 export const PIN_LOCKOUT_MS = 5 * 60 * 1000;
 
 export const DEFAULT_IDLE_TIMEOUT_MS = 30 * 60 * 1000;

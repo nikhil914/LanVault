@@ -16,7 +16,7 @@ declare module 'fastify' {
 export function createMobileAuth(sessions: SessionManager) {
   return async function mobileAuth(request: FastifyRequest, _reply: FastifyReply): Promise<void> {
     const sessionId = request.cookies?.[SESSION_COOKIE_NAME];
-    const session = sessions.touch(typeof sessionId === 'string' ? sessionId : '');
+    const session = sessions.touch(typeof sessionId === 'string' ? sessionId : '', request.lanRemoteIp);
     request.lanSession = session;
   };
 }

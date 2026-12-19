@@ -1,9 +1,12 @@
 import { EventEmitter } from 'node:events';
 import {
   DEFAULT_IDLE_TIMEOUT_MS,
-  MAX_PIN_ATTEMPTS,
+  MAX_PENDING_PAIRING_PER_IP,
+  MAX_PENDING_PAIRING_REQUESTS,
   PAIRING_REQUEST_TTL_MS,
   PAIRING_TOKEN_TTL_MS,
+  PIN_ATTEMPTS_PER_IP,
+  PIN_FAILURES_BEFORE_ROTATE,
   PIN_LOCKOUT_MS,
   SESSION_SWEEP_INTERVAL_MS
 } from '../../shared/constants.js';
@@ -26,7 +29,7 @@ export class SessionManager extends EventEmitter {
   private sessions = new Map<string, SessionRecord>();
   private requests = new Map<string, PendingApproval>();
   private pinFailures = 0;
-  private pinLockedUntil = 0;
+  private readonly ipFailures = new Map<string, { count: number; lockedUntil: number }>();
   private idleTimeoutMs: number;
   private sweeper: NodeJS.Timeout | null = null;
   private pairingOpen = true;
@@ -72,7 +75,7 @@ export class SessionManager extends EventEmitter {
     this.pairing = this.freshPairing();
     this.pairingOpen = true;
     this.pinFailures = 0;
-    this.pinLockedUntil = 0;
+    this.ipFailures.clear();
     this.emit('pairing-rotated', this.getPairingSecrets());
     return this.getPairingSecrets();
   }
@@ -97,22 +100,29 @@ export class SessionManager extends EventEmitter {
     const userAgent = input.userAgent.slice(0, 300);
     const now = Date.now();
 
+    this.assertIpAllowed(input.remoteIp, now);
     if (input.token) {
       if (!safeEqual(input.token, this.pairing.token) || now > this.pairing.expiresAt) {
+        this.recordFailure(input.remoteIp, now);
         throw new AuthError('Pairing token is invalid or expired.', 403);
       }
     } else if (input.pin) {
-      this.assertPinAllowed();
       if (!safeEqual(input.pin, this.pairing.pin) || now > this.pairing.expiresAt) {
-        this.pinFailures += 1;
-        if (this.pinFailures >= MAX_PIN_ATTEMPTS) {
-          this.pinLockedUntil = Date.now() + PIN_LOCKOUT_MS;
-        }
+        this.recordFailure(input.remoteIp, now);
         throw new AuthError('PIN is invalid or expired.', 403);
       }
-      this.pinFailures = 0;
     } else {
       throw new AuthError('A pairing token or PIN is required.', 400);
+    }
+    this.ipFailures.delete(input.remoteIp);
+
+    this.sweep();
+    const pending = [...this.requests.values()].filter((request) => request.status === 'pending');
+    if (
+      pending.length >= MAX_PENDING_PAIRING_REQUESTS ||
+      pending.filter((request) => request.remoteIp === input.remoteIp).length >= MAX_PENDING_PAIRING_PER_IP
+    ) {
+      throw new AuthError('Too many pairing requests are waiting. Approve or deny them on the PC first.', 429);
     }
 
     const request: PendingApproval = {
@@ -230,8 +240,13 @@ export class SessionManager extends EventEmitter {
     return session;
   }
 
-  touch(sessionId: string): SessionRecord {
+  touch(sessionId: string, remoteIp?: string): SessionRecord {
     const session = this.getSession(sessionId);
+    if (remoteIp !== undefined && remoteIp !== session.remoteIp) {
+      // A session cookie only works from the address that was approved, so a
+      // copied cookie is useless from another device on the network.
+      throw new AuthError('This device is not the one that was approved. Pair it again.', 401);
+    }
     const now = Date.now();
     session.lastSeenAt = now;
     session.expiresAt = this.idleTimeoutMs > 0 ? now + this.idleTimeoutMs : null;
@@ -305,9 +320,32 @@ export class SessionManager extends EventEmitter {
     }
   }
 
-  private assertPinAllowed(): void {
-    if (Date.now() < this.pinLockedUntil) {
-      throw new AuthError('Too many PIN attempts. Try again later.', 429);
+  private assertIpAllowed(remoteIp: string, now: number): void {
+    const entry = this.ipFailures.get(remoteIp);
+    if (entry && now < entry.lockedUntil) {
+      throw new AuthError('Too many wrong attempts from this device. Try again later.', 429);
+    }
+  }
+
+  private recordFailure(remoteIp: string, now: number): void {
+    const entry = this.ipFailures.get(remoteIp) ?? { count: 0, lockedUntil: 0 };
+    if (now >= entry.lockedUntil && entry.lockedUntil !== 0) {
+      entry.count = 0;
+      entry.lockedUntil = 0;
+    }
+    entry.count += 1;
+    if (entry.count >= PIN_ATTEMPTS_PER_IP) {
+      entry.lockedUntil = now + PIN_LOCKOUT_MS;
+    }
+    this.ipFailures.set(remoteIp, entry);
+
+    // Cap guesses per PIN across all devices: after enough misses the PIN
+    // changes, so nobody can keep pairing locked and brute force stays hopeless.
+    this.pinFailures += 1;
+    if (this.pinFailures >= PIN_FAILURES_BEFORE_ROTATE) {
+      this.pairing = this.freshPairing();
+      this.pinFailures = 0;
+      this.emit('pairing-rotated', this.getPairingSecrets());
     }
   }
 

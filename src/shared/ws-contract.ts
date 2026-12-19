@@ -25,6 +25,7 @@ export type ServerWsMessage =
   | { type: 'session:revoked'; reason: string }
   | { type: 'shares:updated' }
   | { type: 'devices:updated' }
+  | { type: 'pairing:rotated' }
   | { type: 'pair:request'; request: PairRequestNotice }
   | { type: 'pair:resolved'; requestId: string; status: 'approved' | 'denied' | 'expired' }
   | { type: 'transfer:progress'; progress: TransferProgressNotice }

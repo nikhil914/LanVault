@@ -148,3 +148,12 @@ export function describeAddressClass(raw: string | undefined | null): string {
   if (isLinkLocalAddress(raw)) return 'link-local';
   return 'rejected';
 }
+
+export function isInIpv4Subnet(raw: string | undefined | null, address: string, netmask: string): boolean {
+  const parsed = normalizeRemoteAddress(raw);
+  if (parsed.family !== 'ipv4' || !parsed.ipv4 || !isIpv4(address) || !isIpv4(netmask)) {
+    return false;
+  }
+  const mask = ipv4ToInt(netmask);
+  return (ipv4ToInt(parsed.ipv4) & mask) === (ipv4ToInt(address) & mask);
+}

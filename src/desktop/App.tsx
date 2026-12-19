@@ -115,7 +115,7 @@ export function App() {
     wsRef.current = ws;
     ws.onmessage = (event) => {
       const message = JSON.parse(String(event.data)) as ServerWsMessage;
-      if (message.type === 'pair:request' || message.type === 'devices:updated' || message.type === 'shares:updated') {
+      if (message.type === 'pair:request' || message.type === 'devices:updated' || message.type === 'shares:updated' || message.type === 'pairing:rotated') {
         void refresh(boot);
       }
       if (message.type === 'clipboard:updated') {
@@ -322,6 +322,10 @@ export function App() {
                 <div className="mt-4 rounded-lg bg-vault-900 p-3 text-sm text-slate-300">
                   HTTPS is on. On the phone, open the URL, accept the local certificate warning, or install/trust the LanVault certificate.
                   Fingerprint: <span className="break-all text-blue-300">{state.tlsFingerprint}</span>
+                  <div className="mt-2">
+                    Phones can download the certificate and install steps from{' '}
+                    <span className="break-all text-blue-300">https://{state.settings.bindAddress}:{state.settings.port}/cert</span>
+                  </div>
                 </div>
               )}
             </div>
