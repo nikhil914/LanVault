@@ -52,9 +52,30 @@ function errorText(err: unknown): string {
 }
 
 function formatBytes(value: number): string {
-  if (value < 1024) return `${value} B`;
-  if (value < 1024 * 1024) return `${(value / 1024).toFixed(1)} KB`;
-  return `${(value / (1024 * 1024)).toFixed(1)} MB`;
+  const units = ['B', 'KB', 'MB', 'GB', 'TB'];
+  let size = value;
+  let unit = 0;
+  while (size >= 1024 && unit < units.length - 1) {
+    size /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${Math.round(value)} B` : `${size.toFixed(1)} ${units[unit]}`;
+}
+
+function formatExpiry(expiresAt: number | null): string {
+  if (!expiresAt) return 'No time limit';
+  const minutes = Math.max(0, Math.round((expiresAt - Date.now()) / 60_000));
+  return minutes < 60 ? `Ends in ${minutes} min` : `Ends ${new Date(expiresAt).toLocaleString()}`;
+}
+
+interface TransferRow {
+  uploadId: string;
+  fileName: string;
+  deviceName: string;
+  bytesReceived: number;
+  totalBytes: number;
+  speedBps: number;
+  status: string;
 }
 
 export function App() {
@@ -69,7 +90,7 @@ export function App() {
   const [notes, setNotes] = useState<NoteRecord[]>([]);
   const [noteText, setNoteText] = useState('');
   const [clipText, setClipText] = useState('');
-  const [progress, setProgress] = useState<string>('');
+  const [transfers, setTransfers] = useState<Record<string, TransferRow>>({});
   const [windows, setWindows] = useState<WindowSource[]>([]);
   const [quality, setQuality] = useState<CastQuality>(DEFAULT_CAST_QUALITY);
   const [castTarget, setCastTarget] = useState('');
@@ -193,8 +214,15 @@ export function App() {
           void desktopFetch<NoteRecord[]>(boot, '/api/desktop/notes').then(setNotes);
         }
         if (message.type === 'transfer:progress') {
-          const pct = message.progress.totalBytes ? Math.round((message.progress.bytesReceived / message.progress.totalBytes) * 100) : 0;
-          setProgress(`${message.progress.fileName}: ${pct}% · ${formatBytes(message.progress.speedBps)}/s`);
+          const p = message.progress;
+          setTransfers((current) => {
+            const next = { ...current, [p.uploadId]: { ...p } };
+            // Keep the list short: finished rows beyond the last 20 drop off.
+            const rows = Object.values(next);
+            const finished = rows.filter((row) => row.status !== 'active');
+            for (const row of finished.slice(0, Math.max(0, finished.length - 20))) delete next[row.uploadId];
+            return next;
+          });
         }
         if (message.type === 'audit:event') {
           const search = auditSearchRef.current.trim().toLowerCase();
@@ -430,7 +458,29 @@ export function App() {
             <button className="rounded bg-amber-500 px-3 py-1 text-black" onClick={() => void stopCast()}>Stop Casting</button>
           </div>
         )}
-        {progress && <div className="mb-4 rounded-lg bg-vault-800 px-3 py-2 text-sm">{progress}</div>}
+        {Object.keys(transfers).length > 0 && (
+          <section className="mb-4 rounded-lg bg-vault-800 px-3 py-2 text-sm" aria-label="Uploads from phones" aria-live="polite">
+            <div className="mb-1 flex items-center justify-between">
+              <span className="font-semibold">Uploads from phones</span>
+              <button className="text-slate-400" onClick={() => setTransfers((current) => Object.fromEntries(Object.entries(current).filter(([, row]) => row.status === 'active')))}>
+                Clear finished
+              </button>
+            </div>
+            <ul className="max-h-40 space-y-1 overflow-auto">
+              {Object.values(transfers).map((row) => {
+                const pct = row.totalBytes ? Math.round((row.bytesReceived / row.totalBytes) * 100) : 100;
+                return (
+                  <li key={row.uploadId} className="flex justify-between gap-3">
+                    <span className="truncate">{row.fileName} · {row.deviceName || 'Phone'}</span>
+                    <span className="shrink-0 text-slate-400">
+                      {row.status === 'active' ? `${pct}% · ${formatBytes(row.speedBps)}/s` : row.status === 'completed' ? `Done · ${formatBytes(row.totalBytes)}` : row.status}
+                    </span>
+                  </li>
+                );
+              })}
+            </ul>
+          </section>
+        )}
 
         {tab === 'pair' && (
           <section className="grid gap-6 lg:grid-cols-[320px_1fr]">
@@ -498,8 +548,17 @@ export function App() {
                         {!share.available && <span className="ml-2 rounded bg-amber-700 px-2 py-0.5 text-xs">Not available</span>}
                       </div>
                       <div className="text-xs text-slate-400">{share.canonicalRoot}</div>
+                      {share.temporary && <div className="text-xs text-amber-300">{formatExpiry(share.expiresAt)}</div>}
                     </div>
-                    <button className="text-red-300" onClick={() => desktopFetch(boot, `/api/desktop/shares/${share.shareId}`, { method: 'DELETE' }).then(() => refresh())}>Remove</button>
+                    <button
+                      className="text-red-300"
+                      onClick={() => {
+                        if (!window.confirm(`Stop sharing "${share.displayName}"? Phones lose access; the files stay on this PC.`)) return;
+                        void desktopFetch(boot, `/api/desktop/shares/${share.shareId}`, { method: 'DELETE' }).then(() => refresh());
+                      }}
+                    >
+                      Remove
+                    </button>
                   </div>
                   <div className="mt-3 flex flex-wrap gap-3 text-sm">
                     <select
@@ -560,7 +619,10 @@ export function App() {
                 </div>
                 <button
                   className="rounded bg-red-600 px-3 py-1"
-                  onClick={() => desktopFetch(boot, `/api/desktop/devices/${device.deviceId}/disconnect`, { method: 'POST', body: '{}' }).then(() => refresh())}
+                  onClick={() => {
+                    if (!window.confirm(`Disconnect ${device.deviceName}? It will need to pair again.`)) return;
+                    void desktopFetch(boot, `/api/desktop/devices/${device.deviceId}/disconnect`, { method: 'POST', body: '{}' }).then(() => refresh());
+                  }}
                 >
                   Disconnect Device
                 </button>

@@ -134,15 +134,32 @@ async function startRuntime(requested: HostSettings): Promise<void> {
   });
 
   runtime.audit.on('event', (event: { action: string; deviceName: string | null; target: string | null }) => {
-    if (event.action === 'UPLOAD' && Notification.isSupported()) {
-      new Notification({
-        title: 'LanVault upload',
-        body: `${event.deviceName ?? 'Phone'} uploaded ${event.target ?? 'a file'}`,
-        icon: iconPath
-      }).show();
+    if (event.action === 'UPLOAD') {
+      queueUploadNotice(event.deviceName ?? 'Phone', event.target ?? 'a file');
     }
     mainWindow?.webContents.send('lanvault:host-event', { type: 'audit', payload: event });
   });
+}
+
+const uploadNotices = new Map<string, string[]>();
+let uploadNoticeTimer: NodeJS.Timeout | null = null;
+
+/** Batches uploads that land close together into one notification per phone. */
+function queueUploadNotice(deviceName: string, target: string): void {
+  const list = uploadNotices.get(deviceName) ?? [];
+  list.push(target);
+  uploadNotices.set(deviceName, list);
+  if (uploadNoticeTimer) return;
+  uploadNoticeTimer = setTimeout(() => {
+    uploadNoticeTimer = null;
+    if (Notification.isSupported()) {
+      for (const [device, files] of uploadNotices) {
+        const body = files.length === 1 ? `${device} uploaded ${files[0]}` : `${device} uploaded ${files.length} files`;
+        new Notification({ title: 'LanVault upload', body, icon: iconPath }).show();
+      }
+    }
+    uploadNotices.clear();
+  }, 4000);
 }
 
 function showMainWindow(): void {
