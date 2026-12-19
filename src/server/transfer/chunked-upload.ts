@@ -9,7 +9,8 @@ import {
   DEFAULT_CHUNK_SIZE_BYTES,
   MAX_CHUNK_SIZE_BYTES
 } from '../../shared/constants.js';
-import { ConflictError, LanVaultError, NotFoundError, PathSecurityError } from '../../shared/errors.js';
+import { ConflictError, LanVaultError, NotFoundError, PathSecurityError, PermissionError } from '../../shared/errors.js';
+import { canDeleteRename, canList } from '../shares/permissions.js';
 import type { ConflictMode, SessionRecord, ShareRecord, TransferProgressEvent, UploadSession } from '../../shared/types.js';
 import { EventEmitter } from 'node:events';
 import { safeResolvePath, sanitizeFileName } from '../security/safe-resolve-path.js';
@@ -55,6 +56,12 @@ export class ChunkedUploadManager extends EventEmitter {
     }
     if (!['keep-both', 'overwrite', 'skip'].includes(input.conflictMode)) {
       throw new LanVaultError('Invalid conflict mode.', 400, 'INVALID_CONFLICT');
+    }
+    if (input.conflictMode === 'overwrite' && !canDeleteRename(input.share)) {
+      throw new PermissionError('Overwriting needs a Read-Write share with Delete & Rename turned on.');
+    }
+    if (input.conflictMode === 'skip' && !canList(input.share)) {
+      throw new PermissionError('Upload-only folders always keep both files.');
     }
 
     const originalName = sanitizeFileName(input.fileName);
@@ -348,7 +355,7 @@ export class ChunkedUploadManager extends EventEmitter {
     const event: TransferProgressEvent = {
       uploadId: upload.uploadId,
       shareId: upload.shareId,
-      fileName: upload.storedName,
+      fileName: upload.originalName,
       deviceId: upload.deviceId,
       deviceName: '',
       bytesReceived,

@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import type { FastifyReply, FastifyRequest } from 'fastify';
-import { mimeFromName, isInlineMedia } from '../media/mime.js';
+import { FILE_RESPONSE_CSP, PDF_RESPONSE_CSP, isInlineMedia, servedContentType } from '../media/mime.js';
 import { parseRangeHeader, RangeNotSatisfiableError } from './range.js';
 
 export interface StreamFileOptions {
@@ -21,10 +21,18 @@ export async function streamFileWithRange(
   }
 
   const size = stat.size;
-  const mime = mimeFromName(options.downloadName);
+  const mime = servedContentType(options.downloadName);
   reply.header('Accept-Ranges', 'bytes');
   reply.header('Content-Type', mime);
   reply.header('X-Content-Type-Options', 'nosniff');
+  if (mime === 'application/pdf') {
+    // Chrome will not render PDFs inside a sandboxed document, so PDFs get a
+    // locked-down policy that still allows the in-app preview frame.
+    reply.header('Content-Security-Policy', PDF_RESPONSE_CSP);
+    reply.header('X-Frame-Options', 'SAMEORIGIN');
+  } else {
+    reply.header('Content-Security-Policy', FILE_RESPONSE_CSP);
+  }
   reply.header('Last-Modified', stat.mtime.toUTCString());
   reply.header('Cache-Control', 'private, no-store');
 

@@ -1,4 +1,4 @@
-export function renderPairPage(): string {
+export function renderPairPage(scriptNonce: string): string {
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -32,7 +32,7 @@ export function renderPairPage(): string {
       <div class="status" id="status"></div>
     </div>
   </main>
-  <script>
+  <script nonce="${scriptNonce}">
     const params = new URLSearchParams(location.search);
     const token = params.get('t') || '';
     const statusEl = document.getElementById('status');

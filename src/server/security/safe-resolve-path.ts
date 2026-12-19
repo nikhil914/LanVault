@@ -8,6 +8,8 @@ export interface SafeResolveOptions {
   forCreate?: boolean;
   /** When false, missing targets throw NotFoundError. Default true. */
   mustExist?: boolean;
+  /** When true, any path that resolves to the share root itself is rejected. */
+  disallowRoot?: boolean;
 }
 
 export interface ShareRootRef {
@@ -235,6 +237,18 @@ export function safeResolvePath(
   share: ShareRootRef,
   relativeSubpath: string | undefined | null,
   options: SafeResolveOptions = {}
+): string {
+  const resolved = resolveInsideShare(share, relativeSubpath, options);
+  if (options.disallowRoot && normalizeForContainment(resolved) === normalizeForContainment(share.canonicalRoot)) {
+    throw new PathSecurityError('The share root itself cannot be changed.');
+  }
+  return resolved;
+}
+
+function resolveInsideShare(
+  share: ShareRootRef,
+  relativeSubpath: string | undefined | null,
+  options: SafeResolveOptions
 ): string {
   const canonicalRoot = share.canonicalRoot;
   if (!canonicalRoot) {

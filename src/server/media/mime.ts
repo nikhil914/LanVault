@@ -61,3 +61,23 @@ export function isInlineMedia(fileName: string): boolean {
   const mime = mimeFromName(fileName);
   return mime.startsWith('image/') || mime.startsWith('audio/') || mime.startsWith('video/') || mime === 'application/pdf' || mime.startsWith('text/');
 }
+
+const ACTIVE_CONTENT = new Set([
+  'text/html; charset=utf-8',
+  'text/javascript; charset=utf-8',
+  'application/xml; charset=utf-8',
+  'image/svg+xml'
+]);
+
+/**
+ * Content type used when a shared file is sent to a browser. Types that a
+ * browser would execute (HTML, SVG, scripts, XML) are sent as plain text so a
+ * file in a share can never run inside the LanVault origin.
+ */
+export function servedContentType(fileName: string): string {
+  const mime = mimeFromName(fileName);
+  return ACTIVE_CONTENT.has(mime) ? 'text/plain; charset=utf-8' : mime;
+}
+
+export const FILE_RESPONSE_CSP = "sandbox; default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'";
+export const PDF_RESPONSE_CSP = "default-src 'none'; img-src 'self' data:; style-src 'unsafe-inline'; frame-ancestors 'self'";

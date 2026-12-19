@@ -69,6 +69,7 @@ export function App() {
   const [quality, setQuality] = useState<CastQuality>(DEFAULT_CAST_QUALITY);
   const [castTarget, setCastTarget] = useState('');
   const [casting, setCasting] = useState<{ windowName: string; deviceName: string } | null>(null);
+  const [stopped, setStopped] = useState(false);
   const [firewall, setFirewall] = useState<{ createCommand: string; removeCommand: string; notes: string[] } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -136,6 +137,9 @@ export function App() {
       }
       if (message.type === 'audit:event') {
         void desktopFetch<{ events: AuditEvent[] }>(boot, `/api/desktop/audit?search=${encodeURIComponent(auditSearch)}`).then((body) => setAudit(body.events));
+      }
+      if (message.type === 'server:panic') {
+        setStopped(true);
       }
       if (message.type === 'cast:signal') {
         void handleRemoteSignal(message.payload);
@@ -275,7 +279,12 @@ export function App() {
         <button
           className="mt-4 rounded-lg bg-red-600 px-3 py-2 font-semibold"
           onClick={async () => {
-            await desktopFetch(boot, '/api/desktop/panic', { method: 'POST', body: '{}' });
+            if (!window.confirm('Stop sharing now? Every phone is disconnected and transfers in progress are cut.')) return;
+            try {
+              await desktopFetch(boot, '/api/desktop/panic', { method: 'POST', body: '{}' });
+            } finally {
+              setStopped(true);
+            }
           }}
         >
           Panic kill switch
@@ -567,7 +576,26 @@ export function App() {
         )}
       </main>
 
-      {pending && (
+      {stopped && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/80 p-4">
+          <div className="w-full max-w-lg rounded-2xl bg-vault-800 p-6">
+            <h2 className="text-xl font-semibold">Sharing is stopped</h2>
+            <p className="mt-3 text-slate-300">All phones were disconnected and the LAN server is off.</p>
+            {window.lanvault ? (
+              <button
+                className="mt-5 rounded bg-blue-600 px-4 py-2"
+                onClick={() => void window.lanvault!.restartServer({}).then(() => window.location.reload())}
+              >
+                Start sharing again
+              </button>
+            ) : (
+              <p className="mt-3 text-sm text-slate-400">Restart LanVault to share again.</p>
+            )}
+          </div>
+        </div>
+      )}
+
+      {!stopped && pending && (
         <div className="fixed inset-0 flex items-center justify-center bg-black/70 p-4">
           <div className="w-full max-w-lg rounded-2xl bg-vault-800 p-6">
             <h2 className="text-xl font-semibold">Approve this phone?</h2>
