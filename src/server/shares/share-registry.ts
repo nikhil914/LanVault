@@ -1,8 +1,7 @@
 import { EventEmitter } from 'node:events';
-import fs from 'node:fs';
 import path from 'node:path';
 import { SHARE_SWEEP_INTERVAL_MS } from '../../shared/constants.js';
-import { NotFoundError, PathSecurityError } from '../../shared/errors.js';
+import { LanVaultError, NotFoundError, PathSecurityError } from '../../shared/errors.js';
 import type { SharePermissionMode, ShareRecord } from '../../shared/types.js';
 import { canonicalizeShareRoot } from '../security/safe-resolve-path.js';
 import { randomUuid } from '../security/tokens.js';
@@ -29,23 +28,21 @@ export class ShareRegistry extends EventEmitter {
     super();
     this.filePath = path.join(dataDir, 'shares.json');
     const persisted = readJsonFile<PersistedShare[]>(this.filePath, []);
-    for (const share of persisted) {
-      if (!fs.existsSync(share.canonicalRoot)) {
-        continue;
-      }
-      try {
-        const canonicalRoot = canonicalizeShareRoot(share.canonicalRoot);
-        this.shares.set(share.shareId, { ...share, canonicalRoot });
-      } catch {
-        // Drop shares whose roots can no longer be canonicalized.
-      }
+    for (const share of Array.isArray(persisted) ? persisted : []) {
+      if (!share || typeof share.shareId !== 'string' || typeof share.canonicalRoot !== 'string') continue;
+      // Shares whose folder is missing (unplugged drive, offline network
+      // share) stay registered and come back when the folder returns.
+      this.shares.set(share.shareId, { ...share, available: false });
+      this.refreshAvailability(share.shareId);
     }
-    this.persist();
   }
 
   startSweeper(): void {
     if (this.sweeper) return;
-    this.sweeper = setInterval(() => this.revokeExpired(), SHARE_SWEEP_INTERVAL_MS);
+    this.sweeper = setInterval(() => {
+      this.revokeExpired();
+      this.refreshAll();
+    }, SHARE_SWEEP_INTERVAL_MS);
     this.sweeper.unref();
   }
 
@@ -67,7 +64,34 @@ export class ShareRegistry extends EventEmitter {
     if (!share) {
       throw new NotFoundError('Share not found.');
     }
+    if (!share.available && !this.refreshAvailability(shareId)) {
+      throw new LanVaultError('This folder is not available right now.', 503, 'SHARE_OFFLINE');
+    }
     return share;
+  }
+
+  /** Re-checks whether a share's folder exists. Returns the new state. */
+  refreshAvailability(shareId: string): boolean {
+    const share = this.shares.get(shareId);
+    if (!share) return false;
+    let available = false;
+    try {
+      share.canonicalRoot = canonicalizeShareRoot(share.canonicalRoot);
+      available = true;
+    } catch {
+      available = false;
+    }
+    if (share.available !== available) {
+      share.available = available;
+      this.emit('updated');
+    }
+    return available;
+  }
+
+  private refreshAll(): void {
+    for (const shareId of this.shares.keys()) {
+      this.refreshAvailability(shareId);
+    }
   }
 
   add(input: {
@@ -100,7 +124,8 @@ export class ShareRegistry extends EventEmitter {
       allowDeleteRename: input.permission === 'read-write' ? Boolean(input.allowDeleteRename) : false,
       createdAt: Date.now(),
       expiresAt,
-      temporary: expiresAt !== null
+      temporary: expiresAt !== null,
+      available: true
     };
     this.shares.set(share.shareId, share);
     this.persist();
@@ -117,7 +142,11 @@ export class ShareRegistry extends EventEmitter {
       expiresInMinutes?: number | null;
     }
   ): ShareRecord {
-    const share = this.get(shareId);
+    this.revokeExpired();
+    const share = this.shares.get(shareId);
+    if (!share) {
+      throw new NotFoundError('Share not found.');
+    }
     if (patch.displayName !== undefined) {
       share.displayName = patch.displayName.trim().slice(0, 80) || share.displayName;
     }
@@ -149,19 +178,6 @@ export class ShareRegistry extends EventEmitter {
     }
     this.persist();
     this.emit('updated');
-  }
-
-  revokeTemporaryOnShutdown(): void {
-    let changed = false;
-    for (const [id, share] of this.shares) {
-      if (share.temporary && share.expiresAt === null) {
-        this.shares.delete(id);
-        changed = true;
-      }
-    }
-    if (changed) {
-      this.persist();
-    }
   }
 
   private revokeExpired(): void {

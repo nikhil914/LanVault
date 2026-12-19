@@ -13,10 +13,12 @@ function firstExisting(candidates: string[]): string | null {
 
 export function resolveProjectRoot(): string {
   const here = path.dirname(fileURLToPath(import.meta.url));
+  // The app's own folder comes first; the working directory is only a last
+  // resort for dev tools, so a packaged build never serves another project.
   const candidates = [
-    process.cwd(),
     path.resolve(here, '..', '..'),
-    path.resolve(here, '..', '..', '..')
+    path.resolve(here, '..', '..', '..'),
+    process.cwd()
   ];
   for (const candidate of candidates) {
     if (fs.existsSync(path.join(candidate, 'package.json'))) {

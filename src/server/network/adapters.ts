@@ -3,10 +3,18 @@ import { WINDOWS_HOTSPOT_IP } from '../../shared/constants.js';
 import type { NetworkAdapterInfo } from '../../shared/types.js';
 import { isAllowedLanAddress, isLoopbackAddress, isRfc1918Address } from './private-ip.js';
 
-function classifyAdapter(name: string, address: string, internal: boolean): NetworkAdapterInfo['kind'] {
+// Hyper-V/WSL switches, VM host-only networks, containers and VPN tunnels
+// usually have private addresses a phone on the Wi-Fi cannot reach.
+const VIRTUAL_ADAPTER =
+  /vethernet|hyper-v|wsl|virtualbox|vmware|vmnet|vbox|docker|podman|tailscale|zerotier|wireguard|openvpn|nordlynx|tap-|tun\d|\bvpn\b|npcap|bluetooth|loopback pseudo/;
+
+export function classifyAdapter(name: string, address: string, internal: boolean): NetworkAdapterInfo['kind'] {
   const lower = name.toLowerCase();
   if (internal || isLoopbackAddress(address)) {
     return 'loopback';
+  }
+  if (VIRTUAL_ADAPTER.test(lower)) {
+    return 'virtual';
   }
   if (address === WINDOWS_HOTSPOT_IP || lower.includes('local area connection*') || lower.includes('wi-fi direct') || lower.includes('microsoft wi-fi direct')) {
     return 'hotspot';
@@ -60,8 +68,10 @@ export function listLocalIpv4Adapters(options?: { includeLoopback?: boolean }): 
           return 2;
         case 'other':
           return 3;
-        case 'loopback':
+        case 'virtual':
           return 4;
+        case 'loopback':
+          return 5;
       }
     };
     return rank(a.kind) - rank(b.kind) || a.address.localeCompare(b.address);

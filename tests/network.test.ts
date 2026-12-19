@@ -74,14 +74,28 @@ describe('network policy', () => {
 describe('session and pairing limits', () => {
   function approved(manager: SessionManager, ip: string) {
     const request = manager.createPairingRequest({ token: manager.getPairingSecrets().token, deviceName: 'p', userAgent: 'ua', remoteIp: ip });
-    return manager.approve(request.requestId);
+    manager.approve(request.requestId);
+    return manager.consumeApprovedSession(request.requestId, ip);
   }
 
   it('refuses a session cookie used from another address', () => {
     const manager = new SessionManager();
-    const session = approved(manager, '192.168.1.20');
-    expect(manager.touch(session.sessionId, '192.168.1.20').deviceId).toBe(session.deviceId);
-    expect(() => manager.touch(session.sessionId, '192.168.1.99')).toThrow(/approved/);
+    const { session, token } = approved(manager, '192.168.1.20');
+    expect(manager.touch(token, '192.168.1.20').deviceId).toBe(session.deviceId);
+    expect(() => manager.touch(token, '192.168.1.99')).toThrow(/approved/);
+  });
+
+  it('keeps approved devices across a restart without storing cookies', () => {
+    const dir = makeTempDir('lanvault-sessions-');
+    cleanups.push(() => fs.rmSync(dir, { recursive: true, force: true }));
+    const store = `${dir}/sessions.json`;
+    const first = new SessionManager(60_000, store);
+    const { session, token } = approved(first, '192.168.1.20');
+    expect(fs.readFileSync(store, 'utf8')).not.toContain(token);
+    const second = new SessionManager(60_000, store);
+    expect(second.touch(token, '192.168.1.20').deviceId).toBe(session.deviceId);
+    second.panic();
+    expect(() => new SessionManager(60_000, store).getSession(token)).toThrow();
   });
 
   it('locks only the device that keeps guessing the PIN', () => {

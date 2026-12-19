@@ -19,6 +19,7 @@ interface DesktopShare {
   allowDeleteRename: boolean;
   expiresAt: number | null;
   temporary: boolean;
+  available: boolean;
   canonicalRoot: string;
 }
 
@@ -70,6 +71,8 @@ export function App() {
   const [castTarget, setCastTarget] = useState('');
   const [casting, setCasting] = useState<{ windowName: string; deviceName: string } | null>(null);
   const [stopped, setStopped] = useState(false);
+  const [notice, setNotice] = useState('');
+  const [profile, setProfile] = useState<{ name: string | null; category: string | null } | null>(null);
   const [firewall, setFirewall] = useState<{ createCommand: string; removeCommand: string; notes: string[] } | null>(null);
   const wsRef = useRef<WebSocket | null>(null);
   const pcRef = useRef<RTCPeerConnection | null>(null);
@@ -173,6 +176,11 @@ export function App() {
     });
   }, [refresh]);
 
+  useEffect(() => {
+    if (tab !== 'settings' || !window.lanvault) return;
+    void window.lanvault.getNetworkProfile().then(setProfile).catch(() => setProfile(null));
+  }, [tab]);
+
   const pending = state?.pending[0] ?? null;
 
   async function addShare(folderPath: string, permission: DesktopShare['permission'], allowDeleteRename: boolean, expiresInMinutes: number | null) {
@@ -244,6 +252,33 @@ export function App() {
     await window.lanvault?.setCastingTray(false);
   }
 
+  async function applyFirewall(action: 'create' | 'remove') {
+    if (!window.lanvault || !firewall) {
+      if (firewall) await navigator.clipboard.writeText(action === 'create' ? firewall.createCommand : firewall.removeCommand);
+      setNotice('Command copied. Paste it into an elevated PowerShell window.');
+      return;
+    }
+    setNotice('Waiting for the Windows permission prompt…');
+    const result = await window.lanvault.applyFirewall(action);
+    setNotice(result.ok ? result.message : '');
+    if (!result.ok) setError(result.message);
+  }
+
+  async function restartWith(patch: { bindAddress?: string; port?: number; tlsEnabled?: boolean }) {
+    if (!window.lanvault) {
+      setError('Restart LanVault from the desktop app to change this.');
+      return;
+    }
+    setNotice('Restarting sharing…');
+    const result = await window.lanvault.restartServer(patch);
+    if (!result.ok) {
+      setNotice('');
+      setError(result.message ?? 'The change could not be applied.');
+      return;
+    }
+    window.location.reload();
+  }
+
   const tabs = useMemo(() => ([
     ['pair', 'Pair'],
     ['shares', 'Shares'],
@@ -292,7 +327,13 @@ export function App() {
       </aside>
 
       <main className="flex-1 overflow-auto p-6">
-        {error && <div className="mb-4 rounded-lg bg-red-950 px-3 py-2 text-red-200">{error}</div>}
+        {error && (
+          <div className="mb-4 flex items-start justify-between gap-3 rounded-lg bg-red-950 px-3 py-2 text-red-200">
+            <span>{error}</span>
+            <button className="text-red-300" onClick={() => setError('')} aria-label="Dismiss error">✕</button>
+          </div>
+        )}
+        {notice && <div className="mb-4 rounded-lg bg-vault-800 px-3 py-2 text-slate-200">{notice}</div>}
         {casting && (
           <div className="mb-4 flex items-center justify-between rounded-lg bg-amber-900/60 px-4 py-3">
             <div>Casting: {casting.windowName} to {casting.deviceName}</div>
@@ -362,7 +403,10 @@ export function App() {
                 <div key={share.shareId} className="rounded-2xl bg-vault-800 p-4">
                   <div className="flex items-start justify-between gap-4">
                     <div>
-                      <div className="font-semibold">{share.displayName}</div>
+                      <div className="font-semibold">
+                        {share.displayName}
+                        {!share.available && <span className="ml-2 rounded bg-amber-700 px-2 py-0.5 text-xs">Not available</span>}
+                      </div>
                       <div className="text-xs text-slate-400">{share.canonicalRoot}</div>
                     </div>
                     <button className="text-red-300" onClick={() => desktopFetch(boot, `/api/desktop/shares/${share.shareId}`, { method: 'DELETE' }).then(() => refresh())}>Remove</button>
@@ -531,7 +575,7 @@ export function App() {
               <select
                 className="mt-1 w-full rounded bg-vault-800 px-3 py-2"
                 value={state.settings.bindAddress}
-                onChange={(event) => window.lanvault ? window.lanvault.restartServer({ bindAddress: event.target.value }).then(() => window.location.reload()) : setError('Restart the host from Electron to change the bind adapter.')}
+                onChange={(event) => void restartWith({ bindAddress: event.target.value })}
               >
                 {state.adapters.map((adapter) => (
                   <option key={`${adapter.name}-${adapter.address}`} value={adapter.address}>
@@ -542,10 +586,26 @@ export function App() {
             </label>
             <label className="block">
               Port
-              <input className="mt-1 w-full rounded bg-vault-800 px-3 py-2" type="number" defaultValue={state.settings.port} onBlur={(event) => window.lanvault ? window.lanvault.restartServer({ port: Number(event.target.value) }).then(() => window.location.reload()) : setError('Restart the host from Electron to change the port.')} />
+              <input
+                className="mt-1 w-full rounded bg-vault-800 px-3 py-2"
+                type="number"
+                min={1024}
+                max={65535}
+                defaultValue={state.settings.port}
+                onBlur={(event) => {
+                  const port = Number(event.target.value);
+                  if (port === state.settings.port) return;
+                  if (!Number.isInteger(port) || port < 1024 || port > 65535) {
+                    setError('Use a port between 1024 and 65535.');
+                    event.target.value = String(state.settings.port);
+                    return;
+                  }
+                  void restartWith({ port });
+                }}
+              />
             </label>
             <label className="flex items-center gap-2">
-              <input type="checkbox" checked={state.settings.tlsEnabled} onChange={(event) => window.lanvault ? window.lanvault.restartServer({ tlsEnabled: event.target.checked }).then(() => window.location.reload()) : setError('Restart the host from Electron to change TLS.')} />
+              <input type="checkbox" checked={state.settings.tlsEnabled} onChange={(event) => void restartWith({ tlsEnabled: event.target.checked })} />
               Enable local HTTPS / WSS
             </label>
             <label className="flex items-center gap-2">
@@ -569,10 +629,20 @@ export function App() {
               <div className="rounded-2xl bg-vault-800 p-4">
                 <h2 className="font-semibold">Windows Firewall (Private profile only)</h2>
                 <p className="mt-2 text-sm text-slate-300">{firewall.notes.join(' ')}</p>
-                <pre className="mt-3 overflow-auto rounded bg-vault-900 p-3 text-xs">{firewall.createCommand}</pre>
+                {profile?.category === 'Public' && (
+                  <p className="mt-3 rounded bg-amber-900/60 p-3 text-sm text-amber-100">
+                    Windows treats "{profile.name ?? 'this network'}" as a Public network, so phones can't reach LanVault. On a network you trust, open
+                    Windows Settings, Network &amp; internet, pick this connection and set the network profile to Private.
+                  </p>
+                )}
+                {profile?.category && profile.category !== 'Public' && (
+                  <p className="mt-3 text-sm text-slate-400">Network profile: {profile.category}</p>
+                )}
+                <p className="mt-3 text-xs text-slate-400">Manual command for an elevated PowerShell window:</p>
+                <pre className="mt-1 overflow-auto rounded bg-vault-900 p-3 text-xs">{firewall.createCommand}</pre>
                 <div className="mt-3 flex gap-2">
-                  <button className="rounded bg-blue-600 px-3 py-2" onClick={() => window.lanvault ? window.lanvault.applyFirewall('create') : navigator.clipboard.writeText(firewall.createCommand)}>Create Private rule</button>
-                  <button className="rounded bg-vault-700 px-3 py-2" onClick={() => window.lanvault ? window.lanvault.applyFirewall('remove') : navigator.clipboard.writeText(firewall.removeCommand)}>Remove rule</button>
+                  <button className="rounded bg-blue-600 px-3 py-2" onClick={() => void applyFirewall('create')}>Create Private rule</button>
+                  <button className="rounded bg-vault-700 px-3 py-2" onClick={() => void applyFirewall('remove')}>Remove rule</button>
                 </div>
               </div>
             )}

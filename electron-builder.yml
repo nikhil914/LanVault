@@ -4,10 +4,12 @@ directories:
   output: release
 files:
   - dist/**/*
+  - assets/**/*
   - package.json
 extraMetadata:
   main: dist/electron/main.js
 win:
+  icon: assets/icon.png
   target:
     - target: nsis
       arch:
