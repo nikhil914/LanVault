@@ -1,0 +1,11 @@
+node_modules/
+dist/
+out/
+release/
+.lanvault-data/
+coverage/
+*.log
+.DS_Store
+Thumbs.db
+.env
+.env.*

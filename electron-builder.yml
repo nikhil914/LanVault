@@ -1,0 +1,14 @@
+appId: com.lanvault.desktop
+productName: LanVault
+directories:
+  output: release
+files:
+  - dist/**/*
+  - package.json
+extraMetadata:
+  main: dist/electron/main.js
+win:
+  target:
+    - portable
+  artifactName: LanVault-${version}-portable.exe
+asar: true

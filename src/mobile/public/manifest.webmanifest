@@ -1,0 +1,9 @@
+{
+  "name": "LanVault",
+  "short_name": "LanVault",
+  "start_url": "./",
+  "display": "standalone",
+  "background_color": "#070b14",
+  "theme_color": "#070b14",
+  "description": "LAN-only file sharing with your Windows PC"
+}
