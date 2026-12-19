@@ -23,6 +23,8 @@ export class WebSocketHub {
   private readonly sessions: SessionManager;
   private desktopToken: string;
   private castEnabled = false;
+  private readonly alive = new Set<WebSocket>();
+  private heartbeat: NodeJS.Timeout | null = null;
   private policy: NetworkPolicy | null = null;
   private castTargetDeviceId: string | null = null;
   private castWindowName: string | null = null;
@@ -40,11 +42,30 @@ export class WebSocketHub {
         return;
       }
       this.clients.set(socket, meta);
+      this.alive.add(socket);
+      socket.on('pong', () => this.alive.add(socket));
       this.send(socket, { type: 'hello', role: meta.role, deviceId: meta.deviceId });
       socket.on('message', (raw: RawData) => this.onMessage(socket, raw.toString()));
-      socket.on('close', () => this.clients.delete(socket));
+      socket.on('close', () => {
+        this.clients.delete(socket);
+        this.alive.delete(socket);
+      });
       socket.on('error', () => this.clients.delete(socket));
     });
+
+    // Drop sockets whose phone went to sleep or lost Wi-Fi without closing.
+    this.heartbeat = setInterval(() => {
+      for (const socket of this.clients.keys()) {
+        if (!this.alive.has(socket)) {
+          socket.terminate();
+          this.clients.delete(socket);
+          continue;
+        }
+        this.alive.delete(socket);
+        socket.ping();
+      }
+    }, 30_000);
+    this.heartbeat.unref();
 
     this.sessions.on('revoked', (session: { sessionId: string }, reason: string) => {
       this.broadcastToSession(session.sessionId, { type: 'session:revoked', reason });
@@ -185,6 +206,14 @@ export class WebSocketHub {
       socket.close(4001, 'server-shutdown');
     }
     this.clients.clear();
+  }
+
+  dispose(): void {
+    if (this.heartbeat) {
+      clearInterval(this.heartbeat);
+      this.heartbeat = null;
+    }
+    this.closeAll();
   }
 
   private onMessage(socket: WebSocket, raw: string): void {

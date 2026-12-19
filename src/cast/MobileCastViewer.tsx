@@ -7,7 +7,7 @@ export function MobileCastViewer(props: {
   active: boolean;
   windowName?: string;
   send: (payload: CastSignalPayload) => void;
-  lastSignal: CastSignalPayload | null;
+  subscribe: (listener: (payload: CastSignalPayload) => void) => () => void;
   onStop: () => void;
 }) {
   const videoRef = useRef<HTMLVideoElement | null>(null);
@@ -24,6 +24,31 @@ export function MobileCastViewer(props: {
     }
     const pc = createLanPeer();
     pcRef.current = pc;
+    const pendingIce: RTCIceCandidateInit[] = [];
+    // Signals are applied one at a time, in arrival order; ICE candidates wait
+    // until the offer has been applied.
+    let chain = Promise.resolve();
+    const apply = async (payload: CastSignalPayload) => {
+      if (payload.kind === 'offer' && payload.sdp) {
+        await pc.setRemoteDescription({ type: 'offer', sdp: payload.sdp });
+        for (const candidate of pendingIce.splice(0)) {
+          await pc.addIceCandidate(candidate);
+        }
+        const answer = await pc.createAnswer();
+        await pc.setLocalDescription(answer);
+        props.send({ kind: 'answer', sdp: answer.sdp });
+      }
+      if (payload.kind === 'ice' && payload.candidate) {
+        if (pc.remoteDescription) {
+          await pc.addIceCandidate(payload.candidate);
+        } else {
+          pendingIce.push(payload.candidate);
+        }
+      }
+    };
+    const unsubscribe = props.subscribe((payload) => {
+      chain = chain.then(() => apply(payload)).catch(() => setStats('Connection problem. Stop and cast again.'));
+    });
     pc.ontrack = (event) => {
       if (videoRef.current) {
         videoRef.current.srcObject = event.streams[0] ?? new MediaStream([event.track]);
@@ -44,27 +69,11 @@ export function MobileCastViewer(props: {
     }, 1000);
     void navigator.wakeLock?.request('screen').catch(() => undefined);
     return () => {
+      unsubscribe();
       window.clearInterval(timer);
       pc.close();
     };
   }, [props.active]);
-
-  useEffect(() => {
-    const pc = pcRef.current;
-    const payload = props.lastSignal;
-    if (!pc || !payload) return;
-    void (async () => {
-      if (payload.kind === 'offer' && payload.sdp) {
-        await pc.setRemoteDescription({ type: 'offer', sdp: payload.sdp });
-        const answer = await pc.createAnswer();
-        await pc.setLocalDescription(answer);
-        props.send({ kind: 'answer', sdp: answer.sdp });
-      }
-      if (payload.kind === 'ice' && payload.candidate) {
-        await pc.addIceCandidate(payload.candidate);
-      }
-    })();
-  }, [props.lastSignal]);
 
   if (!props.active) return null;
 

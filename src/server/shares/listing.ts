@@ -1,6 +1,7 @@
 import fs from 'node:fs';
 import fsp from 'node:fs/promises';
 import path from 'node:path';
+import { LanVaultError } from '../../shared/errors.js';
 import type { DirectoryEntry, ShareRecord } from '../../shared/types.js';
 import { mimeFromName, isPreviewable } from '../media/mime.js';
 import { isPathInsideRoot, safeResolvePath, toPosixRelative } from '../security/safe-resolve-path.js';
@@ -24,7 +25,7 @@ export async function listShareDirectory(share: ShareRecord, relativePath: strin
   const absolute = safeResolvePath(share, relativePath, { mustExist: true });
   const stat = await fsp.stat(absolute);
   if (!stat.isDirectory()) {
-    throw new Error('Path is not a directory.');
+    throw new LanVaultError('Path is not a folder.', 400, 'NOT_A_DIRECTORY');
   }
 
   const names = (await fsp.readdir(absolute)).filter((name) => name !== '.' && name !== '..' && !name.startsWith('.lanvault-'));

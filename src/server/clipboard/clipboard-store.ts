@@ -1,5 +1,6 @@
 import { EventEmitter } from 'node:events';
 import path from 'node:path';
+import { LanVaultError } from '../../shared/errors.js';
 import type { ClipboardState, NoteRecord } from '../../shared/types.js';
 import { randomUuid } from '../security/tokens.js';
 import { readJsonFile, writeJsonAtomic } from '../store/persist.js';
@@ -39,10 +40,10 @@ export class ClipboardStore extends EventEmitter {
     deviceName: string | null;
   }): ClipboardState {
     if (typeof input.text !== 'string') {
-      throw new Error('Clipboard text must be a string.');
+      throw new LanVaultError('Clipboard text must be a string.', 400, 'BAD_INPUT');
     }
     if (input.text.length > MAX_CLIPBOARD_CHARS) {
-      throw new Error('Clipboard text is too large.');
+      throw new LanVaultError('Clipboard text is too large.', 413, 'TOO_LARGE');
     }
     this.clipboard = {
       text: input.text,
@@ -61,12 +62,12 @@ export class ClipboardStore extends EventEmitter {
   }
 
   addNote(input: { text: string; source: 'desktop' | 'mobile'; deviceName: string | null }): NoteRecord {
-    const text = input.text.trim();
+    const text = typeof input.text === 'string' ? input.text.trim() : '';
     if (!text) {
-      throw new Error('Note text is required.');
+      throw new LanVaultError('Note text is required.', 400, 'BAD_INPUT');
     }
     if (text.length > MAX_NOTE_CHARS) {
-      throw new Error('Note is too large.');
+      throw new LanVaultError('Note is too large.', 413, 'TOO_LARGE');
     }
     const now = Date.now();
     const note: NoteRecord = {

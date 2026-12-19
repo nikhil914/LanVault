@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ClipboardState, DirectoryEntry, NoteRecord, PublicShare } from '../shared/types.js';
 import type { CastSignalPayload, ServerWsMessage } from '../shared/ws-contract.js';
 import { MobileCastViewer } from '../cast/MobileCastViewer.js';
@@ -6,6 +6,9 @@ import { copyText } from './clipboard.js';
 import { uploadFile } from './upload.js';
 
 type Screen = 'pair' | 'shares' | 'browse' | 'clipboard' | 'preview';
+
+const PAGE_SIZE = 500;
+const PREVIEW_BYTES = 512 * 1024;
 
 function formatSize(size: number | null): string {
   if (size == null) return '';
@@ -33,18 +36,31 @@ export function App() {
   const [error, setError] = useState('');
   const [castActive, setCastActive] = useState(false);
   const [castWindow, setCastWindow] = useState<string>();
-  const [castSignal, setCastSignal] = useState<CastSignalPayload | null>(null);
-  const [ws, setWs] = useState<WebSocket | null>(null);
+  const [total, setTotal] = useState(0);
+  const [pairing, setPairing] = useState(false);
+  const wsRef = useRef<WebSocket | null>(null);
+  const castListeners = useRef(new Set<(payload: CastSignalPayload) => void>());
+  const castBacklog = useRef<CastSignalPayload[]>([]);
 
-  const token = useMemo(() => new URLSearchParams(location.search).get('t') ?? '', []);
-  const pairStarted = useMemo(() => ({ current: false }), []);
+  // Read the pairing token once and drop it from the address bar, so a reload
+  // or a bookmark never starts a new pairing request.
+  const [token] = useState(() => {
+    const value = new URLSearchParams(location.search).get('t') ?? '';
+    if (value) history.replaceState(null, '', location.pathname);
+    return value;
+  });
 
   const [busy, setBusy] = useState('');
 
   async function api<T>(url: string, init?: RequestInit): Promise<T> {
     const response = await fetch(url, { credentials: 'include', ...init });
-    const data = await response.json() as T & { error?: { message: string } };
-    if (!response.ok) throw new Error(data.error?.message ?? 'Request failed');
+    let data: (T & { error?: { message: string } }) | null = null;
+    try {
+      data = (await response.json()) as T & { error?: { message: string } };
+    } catch {
+      data = null;
+    }
+    if (!response.ok || data === null) throw new Error(data?.error?.message ?? `Request failed (${response.status})`);
     return data;
   }
 
@@ -65,8 +81,11 @@ export function App() {
         setScreen('browse');
         return;
       }
-      const body = await api<{ entries: DirectoryEntry[] }>(`/api/shares/${next.shareId}/list?path=${encodeURIComponent(nextPath)}`);
+      const body = await api<{ entries: DirectoryEntry[]; total?: number }>(
+        `/api/shares/${next.shareId}/list?path=${encodeURIComponent(nextPath)}&limit=${PAGE_SIZE}`
+      );
       setEntries(body.entries);
+      setTotal(body.total ?? body.entries.length);
       setScreen('browse');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not open folder');
@@ -76,84 +95,159 @@ export function App() {
   }
 
   useEffect(() => {
-    void api('/api/session/me').then(() => loadShares()).catch(() => setScreen('pair'));
+    void api('/api/session/me')
+      .then(() => loadShares())
+      .catch(() => {
+        setScreen('pair');
+        if (token) void pair();
+      });
   }, []);
 
-  useEffect(() => {
-    if (token && screen === 'pair' && !pairStarted.current) {
-      pairStarted.current = true;
-      void pair();
-    }
-  }, [token]);
+  const subscribeCast = useCallback((listener: (payload: CastSignalPayload) => void) => {
+    castListeners.current.add(listener);
+    // The offer can arrive before the viewer has mounted; hand it over now.
+    for (const payload of castBacklog.current.splice(0)) listener(payload);
+    return () => {
+      castListeners.current.delete(listener);
+    };
+  }, []);
+
+  const paired = screen !== 'pair';
 
   useEffect(() => {
-    if (screen === 'pair') return;
-    const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
-    setWs(socket);
-    socket.onmessage = (event) => {
-      const message = JSON.parse(String(event.data)) as ServerWsMessage;
-      if (message.type === 'session:revoked' || message.type === 'server:panic') {
-        setScreen('pair');
-        setStatus('Disconnected by the PC.');
-      }
-      if (message.type === 'shares:updated') void loadShares();
-      if (message.type === 'clipboard:updated') {
-        setClipboard({
-          text: message.text,
-          updatedAt: message.updatedAt,
-          source: message.source,
-          deviceId: null,
-          deviceName: message.deviceName
-        });
-        setClipDraft(message.text);
-      }
-      if (message.type === 'notes:updated') void api<NoteRecord[]>('/api/notes').then(setNotes);
-      if (message.type === 'transfer:progress') {
-        const pct = message.progress.totalBytes ? Math.round((message.progress.bytesReceived / message.progress.totalBytes) * 100) : 0;
-        setProgress(`${message.progress.fileName} ${pct}%`);
-      }
-      if (message.type === 'cast:state') {
-        setCastActive(message.active);
-        setCastWindow(message.windowName);
-      }
-      if (message.type === 'cast:signal') {
-        setCastSignal(message.payload);
+    if (!paired) return;
+    let closed = false;
+    let retry = 0;
+    let retryTimer: number | null = null;
+
+    const connect = () => {
+      const socket = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws`);
+      wsRef.current = socket;
+      socket.onopen = () => {
+        retry = 0;
+      };
+      socket.onmessage = (event) => {
+        let message: ServerWsMessage;
+        try {
+          message = JSON.parse(String(event.data)) as ServerWsMessage;
+        } catch {
+          return;
+        }
+        if (message.type === 'session:revoked' || message.type === 'server:panic') {
+          closed = true;
+          setScreen('pair');
+          setStatus('Disconnected by the PC.');
+        }
+        if (message.type === 'shares:updated') void loadShares().catch(() => undefined);
+        if (message.type === 'clipboard:updated') {
+          setClipboard({
+            text: message.text,
+            updatedAt: message.updatedAt,
+            source: message.source,
+            deviceId: null,
+            deviceName: message.deviceName
+          });
+          setClipDraft(message.text);
+        }
+        if (message.type === 'notes:updated') void api<NoteRecord[]>('/api/notes').then(setNotes).catch(() => undefined);
+        if (message.type === 'transfer:progress') {
+          const pct = message.progress.totalBytes ? Math.round((message.progress.bytesReceived / message.progress.totalBytes) * 100) : 0;
+          setProgress(`${message.progress.fileName} ${pct}%`);
+        }
+        if (message.type === 'cast:state') {
+          if (!message.active) castBacklog.current = [];
+          setCastActive(message.active);
+          setCastWindow(message.windowName);
+        }
+        if (message.type === 'cast:signal') {
+          if (castListeners.current.size === 0) castBacklog.current.push(message.payload);
+          for (const listener of castListeners.current) listener(message.payload);
+        }
+      };
+      socket.onclose = (event) => {
+        if (closed) return;
+        if (event.code === 4000 || event.code === 4001) return;
+        retry += 1;
+        retryTimer = window.setTimeout(connect, Math.min(15_000, 500 * 2 ** Math.min(retry, 5)));
+      };
+    };
+
+    connect();
+    const wake = () => {
+      if (document.visibilityState === 'visible' && wsRef.current?.readyState === WebSocket.CLOSED && !closed) {
+        if (retryTimer !== null) window.clearTimeout(retryTimer);
+        retry = 0;
+        connect();
       }
     };
-    return () => socket.close();
-  }, [screen]);
+    document.addEventListener('visibilitychange', wake);
+    return () => {
+      closed = true;
+      document.removeEventListener('visibilitychange', wake);
+      if (retryTimer !== null) window.clearTimeout(retryTimer);
+      wsRef.current?.close();
+      wsRef.current = null;
+    };
+  }, [paired]);
 
   async function pair() {
+    if (pairing) return;
+    setPairing(true);
     setError('');
-    setStatus('Waiting for approval on the PC…');
-    const response = await fetch('/api/pair/request', {
-      method: 'POST',
-      credentials: 'include',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        deviceName,
-        token: token || undefined,
-        pin: token ? undefined : pin
-      })
-    });
-    const body = await response.json() as { requestId: string; error?: { message: string } };
-    if (!response.ok) {
-      setError(body.error?.message ?? 'Pairing failed');
-      return;
-    }
-    for (;;) {
-      const poll = await fetch(`/api/pair/status/${body.requestId}?wait=1`, { credentials: 'include' });
-      const state = await poll.json() as { status: string };
-      if (state.status === 'approved') {
-        setStatus('Approved. Opening shares…');
-        await loadShares();
-        return;
-      }
-      if (state.status === 'denied' || state.status === 'expired') {
-        setStatus(`Pairing ${state.status}.`);
+    setStatus('Sending the request to the PC…');
+    try {
+      const response = await fetch('/api/pair/request', {
+        method: 'POST',
+        credentials: 'include',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          deviceName,
+          token: token || undefined,
+          pin: token ? undefined : pin
+        })
+      });
+      const body = (await response.json().catch(() => ({}))) as { requestId?: string; error?: { message: string } };
+      if (!response.ok || !body.requestId) {
+        setError(body.error?.message ?? 'Pairing failed.');
+        setStatus('Connect to this PC on the local network.');
         return;
       }
       setStatus('Waiting for approval on the PC…');
+      let failures = 0;
+      for (;;) {
+        let poll: Response;
+        try {
+          poll = await fetch(`/api/pair/status/${encodeURIComponent(body.requestId)}?wait=1`, { credentials: 'include' });
+        } catch {
+          failures += 1;
+          if (failures >= 5) {
+            setError('Lost the connection to the PC. Check the Wi-Fi and try again.');
+            return;
+          }
+          await new Promise((resolve) => setTimeout(resolve, 1000 * failures));
+          continue;
+        }
+        const state = (await poll.json().catch(() => ({}))) as { status?: string; error?: { message: string } };
+        if (!poll.ok) {
+          setError(state.error?.message ?? 'The pairing request is no longer valid. Request access again.');
+          setStatus('Connect to this PC on the local network.');
+          return;
+        }
+        failures = 0;
+        if (state.status === 'approved') {
+          setStatus('Approved. Opening shares…');
+          await loadShares();
+          return;
+        }
+        if (state.status === 'denied' || state.status === 'expired') {
+          setStatus(`Pairing ${state.status}.`);
+          return;
+        }
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Pairing failed.');
+    } finally {
+      setPairing(false);
     }
   }
 
@@ -162,8 +256,13 @@ export function App() {
     setPreviewText('');
     setScreen('preview');
     if (entry.mimeType?.startsWith('text/') || entry.mimeType?.includes('json')) {
-      const response = await fetch(`/api/shares/${share!.shareId}/preview?path=${encodeURIComponent(entry.relativePath)}`, { credentials: 'include' });
-      setPreviewText(await response.text());
+      const response = await fetch(`/api/shares/${share!.shareId}/preview?path=${encodeURIComponent(entry.relativePath)}`, {
+        credentials: 'include',
+        headers: { range: `bytes=0-${PREVIEW_BYTES - 1}` }
+      });
+      const text = await response.text();
+      const cut = (entry.size ?? 0) > PREVIEW_BYTES;
+      setPreviewText(cut ? `${text}\n\n… Showing the first 512 KB. Use Save to get the whole file.` : text);
     }
   }
 
@@ -201,7 +300,9 @@ export function App() {
             <input className="mt-1 w-full rounded-xl bg-vault-800 px-3 py-3" inputMode="numeric" maxLength={6} value={pin} onChange={(event) => setPin(event.target.value)} />
           </>
         )}
-        <button className="mt-5 w-full rounded-xl bg-blue-600 py-3 font-semibold" onClick={() => void pair()}>Request access</button>
+        <button className="mt-5 w-full rounded-xl bg-blue-600 py-3 font-semibold disabled:opacity-60" disabled={pairing} onClick={() => void pair()}>
+          {pairing ? 'Waiting for the PC…' : 'Request access'}
+        </button>
         {error && <p className="mt-3 text-red-300">{error}</p>}
       </main>
     );
@@ -277,6 +378,18 @@ export function App() {
               </div>
             ))}
           </div>
+          {entries.length < total && (
+            <button
+              className="mt-3 w-full rounded-xl bg-vault-800 py-3 text-sm"
+              onClick={() =>
+                void api<{ entries: DirectoryEntry[] }>(
+                  `/api/shares/${share.shareId}/list?path=${encodeURIComponent(path)}&offset=${entries.length}&limit=${PAGE_SIZE}`
+                ).then((body) => setEntries((current) => [...current, ...body.entries]))
+              }
+            >
+              Show more ({total - entries.length} left)
+            </button>
+          )}
         </div>
       )}
 
@@ -326,9 +439,9 @@ export function App() {
       <MobileCastViewer
         active={castActive}
         windowName={castWindow}
-        lastSignal={castSignal}
-        send={(payload) => ws?.send(JSON.stringify({ type: 'cast:signal', payload }))}
-        onStop={() => ws?.send(JSON.stringify({ type: 'cast:stop' }))}
+        subscribe={subscribeCast}
+        send={(payload) => wsRef.current?.send(JSON.stringify({ type: 'cast:signal', payload }))}
+        onStop={() => wsRef.current?.send(JSON.stringify({ type: 'cast:stop' }))}
       />
     </div>
   );

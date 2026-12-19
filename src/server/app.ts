@@ -378,21 +378,26 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
   app.get('/api/shares/:shareId/list', { preHandler: mobileAuth }, async (request) => {
     const session = requireSession(request);
     const { shareId } = request.params as { shareId: string };
-    const query = request.query as { path?: string };
+    const query = request.query as { path?: string; offset?: string; limit?: string };
     const share = shares.get(shareId);
     assertList(share);
     const relativePath = query.path ?? '';
-    const entries = await listShareDirectory(share, relativePath);
-    audit.record({
-      action: 'VIEW',
-      deviceId: session.deviceId,
-      deviceName: session.deviceName,
-      remoteIp: session.remoteIp,
-      shareId,
-      target: relativePath || '/',
-      detail: 'list'
-    });
-    return { share: toPublicShare(share), path: relativePath, entries };
+    const all = await listShareDirectory(share, relativePath);
+    const offset = Math.max(0, Number.parseInt(query.offset ?? '0', 10) || 0);
+    const limit = query.limit ? Math.min(Math.max(1, Number.parseInt(query.limit, 10) || 1), 5000) : all.length;
+    const entries = all.slice(offset, offset + limit);
+    if (offset === 0) {
+      audit.record({
+        action: 'VIEW',
+        deviceId: session.deviceId,
+        deviceName: session.deviceName,
+        remoteIp: session.remoteIp,
+        shareId,
+        target: relativePath || '/',
+        detail: 'list'
+      });
+    }
+    return { share: toPublicShare(share), path: relativePath, entries, total: all.length, offset };
   });
 
   const sendShareFile = async (request: FastifyRequest, reply: FastifyReply, asAttachment: boolean) => {
@@ -407,15 +412,20 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     if (!stat.isFile()) {
       throw new LanVaultError('Path is not a file.', 400, 'NOT_A_FILE');
     }
-    audit.record({
-      action: asAttachment ? 'DOWNLOAD' : 'VIEW',
-      deviceId: session.deviceId,
-      deviceName: session.deviceName,
-      remoteIp: session.remoteIp,
-      shareId,
-      target: relativePath,
-      detail: asAttachment ? 'download' : 'stream'
-    });
+    // Media players fetch a file in many range requests; log the first one only.
+    const range = request.headers.range;
+    const firstRequest = !range || /^bytes=0-/.test(range.trim());
+    if (firstRequest) {
+      audit.record({
+        action: asAttachment ? 'DOWNLOAD' : 'VIEW',
+        deviceId: session.deviceId,
+        deviceName: session.deviceName,
+        remoteIp: session.remoteIp,
+        shareId,
+        target: relativePath,
+        detail: asAttachment ? 'download' : 'stream'
+      });
+    }
     await streamFileWithRange(request, reply, {
       absolutePath: absolute,
       downloadName: path.basename(absolute),
@@ -1032,7 +1042,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     }
     closed = true;
     hub.stopCast();
-    hub.closeAll();
+    hub.dispose();
     sessions.stopSweeper();
     shares.stopSweeper();
     uploads.stopSweeper();
