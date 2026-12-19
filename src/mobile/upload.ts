@@ -1,11 +1,9 @@
+import { sha256Hex } from './sha256.js';
+
 const UPLOAD_CONCURRENCY = 4;
 
 const CHUNK = 4 * 1024 * 1024;
 
-async function sha256Hex(buffer: ArrayBuffer): Promise<string> {
-  const digest = await crypto.subtle.digest('SHA-256', buffer);
-  return [...new Uint8Array(digest)].map((byte) => byte.toString(16).padStart(2, '0')).join('');
-}
 
 function resumeKey(shareId: string, relativeDir: string, file: File): string {
   return `lanvault-upload:${shareId}:${relativeDir}:${file.name}:${file.size}:${file.lastModified}`;

@@ -104,6 +104,13 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
   const shares = new ShareRegistry(resolved.dataDir);
   const audit = new AuditLog(resolved.dataDir);
   const uploads = new ChunkedUploadManager(resolved.dataDir);
+  uploads.setShareLookup((shareId) => {
+    try {
+      return shares.get(shareId);
+    } catch {
+      return null;
+    }
+  });
   const clipboard = new ClipboardStore(resolved.dataDir);
   const hub = new WebSocketHub(sessions, desktopToken);
   hub.setCastEnabled(settings.windowCastEnabled);
@@ -205,6 +212,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
   sessions.on('revoked', (session: { sessionId: string }, reason: string) => {
     const set = sessionSockets.get(session.sessionId);
     sessionSockets.delete(session.sessionId);
+    uploads.abortAllForSession(session.sessionId);
     if (!set || reason === 'logout') return;
     // Cut transfers that are still streaming for a revoked device.
     for (const socket of set) socket.destroy();
@@ -548,14 +556,12 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     if (!Buffer.isBuffer(body)) {
       throw new LanVaultError('Chunk body must be application/octet-stream.', 415, 'UNSUPPORTED_MEDIA');
     }
-    const { Readable } = await import('node:stream');
     const upload = await uploads.writeChunk({
       uploadId,
       sessionId: session.sessionId,
       index: Number(index),
       expectedSha256: checksum,
-      stream: Readable.from(body),
-      contentLength: body.length
+      body
     });
     return {
       uploadId: upload.uploadId,
@@ -705,7 +711,6 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     if (!session) {
       throw new NotFoundError('Device not found.');
     }
-    uploads.abortAllForSession(session.sessionId);
     audit.record({
       action: 'DISCONNECT',
       deviceId: session.deviceId,
@@ -977,6 +982,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     }
     sessions.startSweeper();
     shares.startSweeper();
+    uploads.startSweeper();
     started = true;
   }
 
@@ -991,6 +997,7 @@ export async function createLanVaultServer(options: LanVaultServerOptions = {}):
     hub.closeAll();
     sessions.stopSweeper();
     shares.stopSweeper();
+    uploads.stopSweeper();
     shares.revokeTemporaryOnShutdown();
     audit.flush();
     if (started) {

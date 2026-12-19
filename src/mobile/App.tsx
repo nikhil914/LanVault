@@ -2,6 +2,7 @@ import { useEffect, useMemo, useState } from 'react';
 import type { ClipboardState, DirectoryEntry, NoteRecord, PublicShare } from '../shared/types.js';
 import type { CastSignalPayload, ServerWsMessage } from '../shared/ws-contract.js';
 import { MobileCastViewer } from '../cast/MobileCastViewer.js';
+import { copyText } from './clipboard.js';
 import { uploadFile } from './upload.js';
 
 type Screen = 'pair' | 'shares' | 'browse' | 'clipboard' | 'preview';
@@ -304,7 +305,7 @@ export function App() {
           <textarea className="h-32 w-full rounded-xl bg-vault-800 p-3" value={clipDraft} onChange={(event) => setClipDraft(event.target.value)} />
           <div className="flex gap-2">
             <button className="rounded-xl bg-blue-600 px-4 py-2" onClick={() => api('/api/clipboard', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: clipDraft }) })}>Send to PC</button>
-            <button className="rounded-xl bg-vault-800 px-4 py-2" onClick={() => navigator.clipboard.writeText(clipboard?.text ?? clipDraft)}>Copy</button>
+            <button className="rounded-xl bg-vault-800 px-4 py-2" onClick={() => void copyText(clipboard?.text ?? clipDraft).then((ok) => setProgress(ok ? 'Copied' : 'Select the text and copy it by hand'))}>Copy</button>
           </div>
           <textarea className="h-24 w-full rounded-xl bg-vault-800 p-3" value={noteDraft} onChange={(event) => setNoteDraft(event.target.value)} placeholder="Quick note" />
           <button className="rounded-xl bg-blue-600 px-4 py-2" onClick={() => api('/api/notes', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text: noteDraft }) }).then(() => { setNoteDraft(''); return api<NoteRecord[]>('/api/notes').then(setNotes); })}>Save note</button>

@@ -1,12 +1,11 @@
 export const APP_NAME = 'LanVault';
-export const APP_VERSION = '0.2.1';
+export const APP_VERSION = '0.2.2';
 
 export const DEFAULT_PORT = 47821;
 export const DEFAULT_CHUNK_SIZE_BYTES = 4 * 1024 * 1024;
 export const MAX_CHUNK_SIZE_BYTES = 5 * 1024 * 1024;
 export const MAX_JSON_BODY_BYTES = 1 * 1024 * 1024;
 export const MAX_PATH_LENGTH = 4096;
-export const MAX_URL_DECODE_PASSES = 5;
 export const MAX_FILENAME_LENGTH = 240;
 
 export const PAIRING_TOKEN_TTL_MS = 15 * 60 * 1000;
